@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import subprocess
 import tempfile
 import tomllib
 from pathlib import Path
+from urllib.parse import urlencode
 
 import tomlkit
 
@@ -188,10 +190,52 @@ def release_sha(
     return tag, f"https://github.com/{repo}.git", head
 
 
-def current_version(release, name: str, version, origin: str, sha: str):
-    from quivers.packages.atindex import Publisher, connect_repository
+def github_api(path: str) -> dict:
+    """Read Actions metadata with the job's read-only token."""
+    return json.loads(subprocess.check_output(["gh", "api", path], text=True))
 
-    publisher = Publisher(connect_repository("at://" + release["publisher"]))
+
+def require_main_ci(cfg: dict, sha: str) -> None:
+    """Require both source checks from this workflow's push run for the commit."""
+    repo = cfg["repository"]
+    query = urlencode(
+        {"head_sha": sha, "branch": cfg["branch"], "event": "push", "status": "success"}
+    )
+    actions = f"repos/{repo}/actions"
+    runs = github_api(f"{actions}/workflows/check.yml/runs?{query}")["workflow_runs"]
+    required = {
+        "Check literate sources (ubuntu-latest)",
+        "Check literate sources (macos-15)",
+    }
+    for run in runs:
+        if (
+            run["head_sha"] != sha
+            or run["head_branch"] != cfg["branch"]
+            or run["event"] != "push"
+            or run["status"] != "completed"
+            or run["conclusion"] != "success"
+        ):
+            continue
+        jobs = github_api(f"{actions}/runs/{run['id']}/jobs")["jobs"]
+        checked = {
+            job["name"]
+            for job in jobs
+            if job["head_sha"] == sha
+            and job["status"] == "completed"
+            and job["conclusion"] == "success"
+            and any(
+                step["name"] == "Run python .github/qvr-ci.py source"
+                and step["conclusion"] == "success"
+                for step in job["steps"]
+            )
+        }
+        if required <= checked:
+            print(f"Source checks passed for {sha} at {run['html_url']}.")
+            return
+    raise ValueError(f"Wait for both source checks on {cfg['branch']} at {sha}.")
+
+
+def current_version(publisher, name: str, version, origin: str, sha: str):
     if version not in publisher.versions(name):
         return None
     record = publisher.version(name, version)
@@ -207,7 +251,38 @@ def current_version(release, name: str, version, origin: str, sha: str):
     return record
 
 
-def record_release(mode: str, manifest: dict, cfg: dict) -> None:
+def earlier_records(publisher, name: str, version) -> dict[str, str]:
+    """The record identities considered when checking a version bump."""
+    return {
+        earlier.render(): publisher.version(name, earlier).cid
+        for earlier in publisher.versions(name)
+        if earlier != version
+    }
+
+
+def write_plan(path: Path, identity: dict, versions: dict, record: dict) -> None:
+    plan = json.dumps(
+        {"identity": identity, "versions": versions, "record": record}, sort_keys=True
+    ).encode("utf-8")
+    path.write_bytes(plan)
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with Path(output).open("a", encoding="utf-8") as stream:
+            stream.write(f"sha256={sha256(plan).hexdigest()}\n")
+
+
+def read_plan(path: Path, identity: dict, versions: dict, digest: str) -> dict:
+    plan = path.read_bytes()
+    if sha256(plan).hexdigest() != digest:
+        raise ValueError("The publication plan must match the registry job's digest.")
+    data = json.loads(plan)
+    if data["identity"] != identity:
+        raise ValueError("The publication plan belongs to another release.")
+    if data["versions"] != versions:
+        raise ValueError("The package's published versions changed since planning.")
+    return data["record"]
+
+
+def record_release(mode: str, manifest: dict, cfg: dict, plan_path: Path) -> None:
     """Plan, publish once, or replay the registry record in a fresh consumer."""
     from quivers.packages import atindex
     from quivers.packages.atnames import ENTRY_COLLECTION, package_uri
@@ -215,7 +290,7 @@ def record_release(mode: str, manifest: dict, cfg: dict) -> None:
     from quivers.packages.release import publish_record
     from quivers.packages.versions import Version
 
-    _, origin, sha = release_sha(manifest, cfg, os.environ)
+    tag, origin, sha = release_sha(manifest, cfg, os.environ)
     name = manifest["package"]["name"]
     version = Version.parse(manifest["package"]["version"])
     did, index = cfg["publisher"], "at://" + cfg["index"]
@@ -223,18 +298,24 @@ def record_release(mode: str, manifest: dict, cfg: dict) -> None:
         raise ValueError(
             "Declare the publisher and index by public DID in qvr-ci.toml."
         )
-    publisher = "at://" + did
+    publisher_url = "at://" + did
+    repository = atindex.connect_repository(publisher_url)
+    publisher = atindex.Publisher(repository)
     expected = package_uri(did, name)
+    identity = {"tag": tag, "origin": origin, "commit": sha, "package": expected}
 
     def granted() -> bool:
-        grant = atindex.connect_repository(index).get_record(ENTRY_COLLECTION, name)
+        directory = (
+            repository if index == publisher_url else atindex.connect_repository(index)
+        )
+        grant = directory.get_record(ENTRY_COLLECTION, name)
         if grant is None:
             return False
         if atindex.parse_grant(grant.value, where=index).package != expected:
             raise ValueError("The index already grants this name to another publisher.")
         return True
 
-    exists = current_version(cfg, name, version, origin, sha)
+    exists = current_version(publisher, name, version, origin, sha)
     if mode == "verify":
         if exists is None:
             raise ValueError("The live registry version was not found.")
@@ -268,50 +349,80 @@ def record_release(mode: str, manifest: dict, cfg: dict) -> None:
         return
 
     already_granted = granted()
-    if mode == "publish" and not all(
+    versions = earlier_records(publisher, name, version)
+    if mode == "plan":
+        if exists is None:
+            entry, uri = publish_record(
+                publisher_url,
+                origin,
+                sha,
+                GitCache(ROOT / ".qvr" / "publish"),
+                dry_run=True,
+                repository=repository,
+            )
+            if (
+                earlier_records(atindex.Publisher(repository), name, version)
+                != versions
+            ):
+                raise ValueError(
+                    "The package's published versions changed during planning."
+                )
+        else:
+            entry, uri = exists.entry, exists.uri
+        # The authenticated publisher fills in the package CID when writing.
+        package = atindex.PublishedPackage(
+            name=name, uri=expected, cid="", source=origin
+        )
+        write_plan(
+            plan_path, identity, versions, atindex.entry_record(entry, package=package)
+        )
+        print(
+            f"Plan {uri} at {entry.commit}, with documentation {entry.documentation}."
+        )
+        return
+
+    if not all(
         os.environ.get(key)
         for key in ("QVR_ATPROTO_IDENTIFIER", "QVR_ATPROTO_APP_PASSWORD")
     ):
         raise ValueError(
             "Configure the package-index environment's release credential."
         )
-
+    plan = read_plan(
+        plan_path, identity, versions, os.environ["QVR_PUBLICATION_PLAN_SHA256"]
+    )
+    entry = atindex.parse_record(plan, where=str(plan_path), package=expected)
+    if (
+        entry.name != name
+        or entry.version != version
+        or entry.url != origin
+        or entry.commit != sha
+        or entry.subdir
+        or {module.path for module in entry.modules}
+        != set(manifest["package"]["modules"])
+    ):
+        raise ValueError("The publication plan disagrees with the checked-out package.")
     if exists is None:
-        cache = GitCache(ROOT / ".qvr" / "publish")
-        entry, uri = publish_record(
-            publisher,
-            origin,
-            sha,
-            cache,
-            dry_run=True,
-            repository=atindex.connect_repository(publisher),
-        )
-        print(
-            f"Plan {uri} at {entry.commit}, with documentation {entry.documentation}."
-        )
-        if mode == "plan":
-            return
-        _, uri = publish_record(
-            publisher,
-            origin,
-            sha,
-            cache,
-            repository=atindex.connect_owned_repository(publisher),
-        )
-        print(f"Published {uri}.")
+        owned = atindex.connect_owned_repository(publisher_url)
+        result = atindex.Publisher(owned).publish(entry)
+        print(f"Published {result.uri}.")
+    elif exists.entry != entry:
+        raise ValueError("The published version disagrees with the approved pins.")
     else:
         print(f"{exists.uri} already exists at the expected commit.")
-    if mode == "publish" and not already_granted:
-        # The request is idempotent. Only the index maintainer grants the name.
+    if not already_granted:
         call("qvr", "request-grant", "--index", index, name)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "mode", choices=("source", "registry", "plan", "publish", "verify")
+        "mode",
+        choices=("source", "require-main-ci", "registry", "plan", "publish", "verify"),
     )
-    mode = parser.parse_args().mode
+    parser.add_argument("--plan", type=Path, default=ROOT / "qvr-publication-plan.json")
+    args = parser.parse_args()
+    mode = args.mode
     config = load(CONFIG)
     manifest = source_manifest(ROOT)
     if mode == "source":
@@ -325,10 +436,13 @@ def main() -> None:
         )
         with tempfile.TemporaryDirectory() as tmp:
             test_package(setup_sources(ROOT, config, Path(tmp)))
+    elif mode == "require-main-ci":
+        _, _, sha = release_sha(manifest, config["release"], os.environ)
+        require_main_ci(config["release"], sha)
     elif mode == "registry":
         test_package(ROOT)
     else:
-        record_release(mode, manifest, config["release"])
+        record_release(mode, manifest, config["release"], args.plan)
 
 
 if __name__ == "__main__":

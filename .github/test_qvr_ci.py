@@ -1,5 +1,6 @@
 """Check release gates without sending requests or using credentials."""
 
+from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
@@ -7,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 from quivers.packages import atindex
+from quivers.packages.index import IndexEntry
+from quivers.packages.lockfile import LockedModule
 from quivers.packages.versions import Version
 
 spec = importlib.util.spec_from_file_location(
@@ -99,11 +102,17 @@ def registry(monkeypatch, tmp_path):
     from quivers.packages import release
 
     version = Version.parse("1.2.3")
-    entry = SimpleNamespace(
-        url=URL, commit=SHA, subdir="", documentation="https://docs.example/demo"
+    entry = IndexEntry(
+        name="demo",
+        version=version,
+        url=URL,
+        commit=SHA,
+        documentation="https://docs.example/demo",
+        modules=(LockedModule(path="demo", core="a" * 64, interface="b" * 64),),
     )
     state = SimpleNamespace(
         existing=False,
+        plan=tmp_path / "plan.json",
         yanked=False,
         grant=None,
         calls=[],
@@ -115,11 +124,16 @@ def registry(monkeypatch, tmp_path):
     )
     public = SimpleNamespace(get_record=lambda *_: state.grant)
 
-    def publish(*args, repository, dry_run=False):
-        state.calls.append(("publish", dry_run, repository))
-        if not dry_run:
-            state.existing = True
+    def prepare(*args, repository, dry_run):
+        assert dry_run is True and repository is public
+        state.calls.append(("plan",))
         return entry, state.record.uri
+
+    def publish(entry_to_write):
+        assert entry_to_write == entry
+        state.calls.append(("write",))
+        state.existing = True
+        return state.record
 
     monkeypatch.setattr(ci, "ROOT", tmp_path)
     monkeypatch.setattr(ci, "release_sha", lambda *_: ("v1.2.3", URL, SHA))
@@ -132,31 +146,34 @@ def registry(monkeypatch, tmp_path):
                 (version,) if state.existing and not state.yanked else ()
             ),
             version=lambda *_: state.record,
+            publish=publish,
         ),
     )
     monkeypatch.setattr(atindex, "connect_repository", lambda *_: public)
     monkeypatch.setattr(atindex, "connect_owned_repository", lambda url: ("owned", url))
-    monkeypatch.setattr(release, "publish_record", publish)
+    monkeypatch.setattr(release, "publish_record", prepare)
     monkeypatch.setattr(ci, "call", lambda *args, **kw: state.calls.append((args, kw)))
     return state
 
 
-def test_plan_uses_read_only_repository_and_requests_review_once_published(
-    registry, monkeypatch
-):
-    ci.record_release("plan", MANIFEST, CFG["release"])
-    assert registry.calls[0][:2] == ("publish", True)
-    assert len(registry.calls) == 1
+def test_write_uses_approved_plan_without_a_second_build(registry, monkeypatch):
+    output = registry.plan.parent / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    ci.record_release("plan", MANIFEST, CFG["release"], registry.plan)
+    assert registry.calls == [("plan",)]
+    digest = sha256(registry.plan.read_bytes()).hexdigest()
+    assert output.read_text() == f"sha256={digest}\n"
     monkeypatch.delenv("QVR_ATPROTO_IDENTIFIER", raising=False)
     monkeypatch.delenv("QVR_ATPROTO_APP_PASSWORD", raising=False)
     with pytest.raises(ValueError, match="release credential"):
-        ci.record_release("publish", MANIFEST, CFG["release"])
+        ci.record_release("publish", MANIFEST, CFG["release"], registry.plan)
     monkeypatch.setenv("QVR_ATPROTO_IDENTIFIER", "test.example")
     monkeypatch.setenv("QVR_ATPROTO_APP_PASSWORD", "placeholder")
+    monkeypatch.setenv("QVR_PUBLICATION_PLAN_SHA256", digest)
     registry.calls.clear()
-    ci.record_release("publish", MANIFEST, CFG["release"])
-    assert registry.calls[1] == ("publish", False, ("owned", "at://" + DID))
-    assert registry.calls[2][0] == (
+    ci.record_release("publish", MANIFEST, CFG["release"], registry.plan)
+    assert registry.calls[0] == ("write",)
+    assert registry.calls[1][0] == (
         "qvr",
         "request-grant",
         "--index",
@@ -164,21 +181,92 @@ def test_plan_uses_read_only_repository_and_requests_review_once_published(
         "demo",
     )
     registry.calls.clear()
-    ci.record_release("publish", MANIFEST, CFG["release"])
+    ci.record_release("publish", MANIFEST, CFG["release"], registry.plan)
     assert len(registry.calls) == 1
     assert registry.calls[0][0][:2] == ("qvr", "request-grant")
 
 
 def test_release_preserves_immutable_pins(registry):
     registry.existing = True
-    registry.record.entry.commit = "1" * 40
+    original = registry.record.entry
+    registry.record.entry = original.with_(commit="1" * 40)
     with pytest.raises(ValueError, match="another source"):
-        ci.record_release("plan", MANIFEST, CFG["release"])
-    registry.record.entry.commit = SHA
+        ci.record_release("plan", MANIFEST, CFG["release"], registry.plan)
+    registry.record.entry = original
     registry.yanked = True
     with pytest.raises(ValueError, match="yanked"):
-        ci.record_release("plan", MANIFEST, CFG["release"])
+        ci.record_release("plan", MANIFEST, CFG["release"], registry.plan)
     assert not registry.calls
+
+
+@pytest.mark.parametrize(
+    ("identity", "versions", "mutate", "message"),
+    [
+        ({"tag": "v2.0.0"}, {}, False, "another release"),
+        ({"tag": "v1.2.3"}, {"1.2.2": "new"}, False, "changed since planning"),
+        ({"tag": "v1.2.3"}, {}, True, "registry job's digest"),
+    ],
+)
+def test_publication_plan_rejects_drift(tmp_path, identity, versions, mutate, message):
+    plan = tmp_path / "plan.json"
+    ci.write_plan(plan, {"tag": "v1.2.3"}, {}, {"record": "plan"})
+    digest = sha256(plan.read_bytes()).hexdigest()
+    if mutate:
+        plan.write_bytes(plan.read_bytes() + b" ")
+    with pytest.raises(ValueError, match=message):
+        ci.read_plan(plan, identity, versions, digest)
+
+
+@pytest.mark.parametrize("mismatch", ["sha", "branch", "event", "step", None])
+def test_release_requires_executed_source_matrix(monkeypatch, mismatch):
+    run = {
+        "head_sha": SHA,
+        "head_branch": "main",
+        "event": "push",
+        "status": "completed",
+        "conclusion": "success",
+        "id": 7,
+        "html_url": "https://github.com/example/demo/actions/runs/7",
+    }
+    if mismatch == "sha":
+        run["head_sha"] = "1" * 40
+    if mismatch == "branch":
+        run["head_branch"] = "topic"
+    if mismatch == "event":
+        run["event"] = "pull_request"
+    jobs = [
+        {
+            "name": f"Check literate sources ({os})",
+            "head_sha": SHA,
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+                {
+                    "name": "Run python .github/qvr-ci.py source",
+                    "conclusion": "skipped"
+                    if mismatch == "step" and os == "macos-15"
+                    else "success",
+                }
+            ],
+        }
+        for os in ("ubuntu-latest", "macos-15")
+    ]
+
+    def api(path):
+        if "/workflows/check.yml/runs?" in path:
+            assert f"head_sha={SHA}" in path
+            assert "branch=main" in path
+            assert "event=push" in path
+            return {"workflow_runs": [run]}
+        assert path == "repos/example/demo/actions/runs/7/jobs"
+        return {"jobs": jobs}
+
+    monkeypatch.setattr(ci, "github_api", api)
+    if mismatch is None:
+        ci.require_main_ci(CFG["release"], SHA)
+    else:
+        with pytest.raises(ValueError, match="both source checks"):
+            ci.require_main_ci(CFG["release"], SHA)
 
 
 def test_consumer_replays_the_expected_git_and_record_pins(registry, monkeypatch):
@@ -197,7 +285,7 @@ def test_consumer_replays_the_expected_git_and_record_pins(registry, monkeypatch
             assert env["GIT_ALLOW_PROTOCOL"] == ""
 
     monkeypatch.setattr(ci, "call", call)
-    ci.record_release("verify", MANIFEST, CFG["release"])
+    ci.record_release("verify", MANIFEST, CFG["release"], registry.plan)
     assert calls == [
         ("qvr", "add", f"@{DID}/demo@1.2.3"),
         ("qvr", "fetch"),
