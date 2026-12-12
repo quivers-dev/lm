@@ -24,15 +24,18 @@ step receives this credential.
 
 ## Publish a version
 
-1. Set the version in `qvr.toml` and `pyproject.toml`, merge to `main`,
-   and publish a stable GitHub release tagged `vMAJOR.MINOR.PATCH` at
-   that commit.
-2. The registry job checks the manifest version, tag, event commit, and
-   ancestry on `main`, then plans the publication against the public index.
-   Review the source commit, version, and documentation link in that plan
-   before approving the `package-index` deployment.
-3. On approval the publish job writes the version and requests the `lm`
-   short name if needed. The verify job installs the publisher-qualified
+1. Set the version in `qvr.toml` and `pyproject.toml` and merge to `main`.
+   Wait for the Linux and macOS checks on that commit to pass, then tag
+   it `vMAJOR.MINOR.PATCH` and publish the stable GitHub release.
+2. The registry job verifies the tag and both checks on its commit,
+   builds and tests against the public index, and saves the proposed
+   version record. Review the source commit, version, and documentation
+   link in the plan before approving the `package-index` deployment.
+3. On approval the publish job checks the saved plan's SHA-256 digest,
+   confirms that it matches the tagged package, and checks whether the
+   package's version history has changed since planning. It writes the
+   approved version record and requests the `lm` short name if needed.
+   The verify job installs the publisher-qualified
    release in a fresh consumer, compares the locked version, commit, and
    record with the published entry, then fetches and builds offline.
 4. For the first release, the index maintainer inspects

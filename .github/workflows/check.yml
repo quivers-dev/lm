@@ -27,6 +27,7 @@ env:
 jobs:
   source:
     name: Check literate sources
+    if: github.event_name != 'release'
     strategy:
       fail-fast: false
       matrix:
@@ -42,8 +43,17 @@ jobs:
 
   registry:
     name: Check released dependencies and plan publication
-    if: (github.event_name == 'release' && !github.event.release.prerelease) || inputs.check_registry
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'release' && !github.event.release.prerelease && needs.source.result == 'skipped') ||
+        (github.event_name == 'workflow_dispatch' && inputs.check_registry && needs.source.result == 'success')
+      )
     needs: source
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      plan-sha256: ${{ steps.plan.outputs.sha256 }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -52,11 +62,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-qvr
+      - name: Confirm the tagged commit passed both main source checks
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/qvr-ci.py require-main-ci
       - name: Resolve, fetch, rebuild offline and test
         run: python .github/qvr-ci.py registry
       - name: Check the exact proposed registry entry without credentials
         if: github.event_name == 'release'
-        run: python .github/qvr-ci.py plan
+        id: plan
+        run: python .github/qvr-ci.py plan --plan "$RUNNER_TEMP/qvr-publication-plan.json"
+      - name: Save the checked publication plan
+        if: github.event_name == 'release'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qvr-publication-plan
+          path: ${{ runner.temp }}/qvr-publication-plan.json
+          if-no-files-found: error
+          overwrite: true
 
   publish:
     name: Write the registry version and request a short name
@@ -71,11 +95,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-qvr
+      - name: Download the checked publication plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qvr-publication-plan
+          path: ${{ runner.temp }}/qvr-release-plan
       - name: Publish the verified tag
         env:
           QVR_ATPROTO_IDENTIFIER: quivers.dev
           QVR_ATPROTO_APP_PASSWORD: ${{ secrets.QVR_ATPROTO_APP_PASSWORD }}
-        run: python .github/qvr-ci.py publish
+          QVR_PUBLICATION_PLAN_SHA256: ${{ needs.registry.outputs.plan-sha256 }}
+        run: python .github/qvr-ci.py publish --plan "$RUNNER_TEMP/qvr-release-plan/qvr-publication-plan.json"
 
   verify:
     name: Install from the public index as a fresh consumer

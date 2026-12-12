@@ -44,12 +44,11 @@ are organized by the modeling or estimation problem they address.
 
 ## Add to a QVR project
 
-From a project containing `qvr.toml`, install this checkout with
-`qvr add lm --path /path/to/lm`. This records the dependency in the
-project manifest and resolves its public modules into the project's
-`qvr.lock`. Once the registry grants the short name, the corresponding
-registry command is `qvr add lm` with the Quivers `layers` extra
-installed. [Quivers package guide](https://quivers.dev/reference/qvr/packages/)
+With the Quivers `layers` extra installed, run `qvr add lm` from a
+project containing `qvr.toml`. This records the dependency in the
+manifest and pins the registry version and source commit in `qvr.lock`.
+To work against a local checkout, use `qvr add lm --path /path/to/lm`.
+[Quivers package guide](https://quivers.dev/reference/qvr/packages/)
 
 The QVR package depends on the standard library. Import the modules for
 the model or objective you need, for instance `import lm.strings as S` for
