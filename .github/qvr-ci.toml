@@ -1,0 +1,5 @@
+[release]
+repository = "quivers-dev/lm"
+branch = "main"
+publisher = "did:plc:f5ikyd5ukm7tugfwrqb5mbpq"
+index = "did:plc:f5ikyd5ukm7tugfwrqb5mbpq"

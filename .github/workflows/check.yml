@@ -1,0 +1,92 @@
+name: Check and release the package
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      check_registry:
+        description: Check the manifest against released dependencies
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qvr-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  OMP_NUM_THREADS: "1"
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  source:
+    name: Check literate sources
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-qvr
+      - run: python .github/qvr-ci.py source
+
+  registry:
+    name: Check released dependencies and plan publication
+    if: (github.event_name == 'release' && !github.event.release.prerelease) || inputs.check_registry
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-qvr
+      - name: Resolve, fetch, rebuild offline and test
+        run: python .github/qvr-ci.py registry
+      - name: Check the exact proposed registry entry without credentials
+        if: github.event_name == 'release'
+        run: python .github/qvr-ci.py plan
+
+  publish:
+    name: Write the registry version and request a short name
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: registry
+    environment: package-index
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-qvr
+      - name: Publish the verified tag
+        env:
+          QVR_ATPROTO_IDENTIFIER: quivers.dev
+          QVR_ATPROTO_APP_PASSWORD: ${{ secrets.QVR_ATPROTO_APP_PASSWORD }}
+        run: python .github/qvr-ci.py publish
+
+  verify:
+    name: Install from the public index as a fresh consumer
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-qvr
+      - run: python .github/qvr-ci.py verify

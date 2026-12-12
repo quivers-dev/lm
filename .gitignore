@@ -1,0 +1,9 @@
+.qvr/
+__pycache__/
+.pytest_cache/
+.venv/
+*.egg-info/
+build/
+dist/
+qvr.lock
+.ruff_cache/

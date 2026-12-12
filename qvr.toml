@@ -1,0 +1,9 @@
+[package]
+name = "lm"
+version = "0.1.0"
+quivers = ">=0.88.0"
+modules = [
+    "lm", "lm.distribution", "lm.autoregressive", "lm.strings", "lm.ngram",
+    "lm.recurrent", "lm.structured", "lm.diffusion", "lm.estimation", "lm.likelihood",
+    "lm.objectives", "lm.runtime", "lm.checkpoint", "lm.adaptation",
+]
