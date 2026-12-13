@@ -15,12 +15,21 @@ export define mean_log_ratio(first : LM.Score, second : LM.Score) : D.Option[Rea
         return D.Some((first.log_probability - second.log_probability) / real(first.tokens))
     else
         return D.None
+
+define equally_scored() : D.Option[Real] !{} =
+    mean_log_ratio({log_probability = -4.0, tokens = 2}, {log_probability = -7.0, tokens = 2})
+
+define differently_scored() : D.Option[Real] !{} =
+    mean_log_ratio({log_probability = -4.0, tokens = 2}, {log_probability = -7.0, tokens = 3})
+
+define empty_corpora() : D.Option[Real] !{} =
+    mean_log_ratio({log_probability = 0.0, tokens = 0}, {log_probability = 0.0, tokens = 0})
 ```
 
 ```qvr example [numbers=float64]
-expect mean_log_ratio({log_probability = -4.0, tokens = 2}, {log_probability = -7.0, tokens = 2}) == D.Some(1.5)
-expect mean_log_ratio({log_probability = -4.0, tokens = 2}, {log_probability = -7.0, tokens = 3}) == D.None
-expect mean_log_ratio({log_probability = 0.0, tokens = 0}, {log_probability = 0.0, tokens = 0}) == D.None
+expect equally_scored() == D.Some(1.5)
+expect differently_scored() == D.None
+expect empty_corpora() == D.None
 ```
 
 For a conditional generation or prediction task, Python's
