@@ -310,3 +310,35 @@ end token. Since a finite vocabulary and fixed order admit only finitely
 many histories, these probabilities have a positive minimum. Thus both
 estimators terminate with probability one, a special case of the
 finite-state criterion for tightness. [Du et al. (2023, Thm. 5.3)](https://aclanthology.org/2023.acl-long.543/)
+
+## Modified Kneser–Ney and ARPA files
+
+When the context *the child* is unseen, an estimator can consult how
+widely *slept* occurs across left contexts. In modified Kneser–Ney
+smoothing, lower orders use the number of distinct predecessors of
+an n-gram, with raw counts at the highest order and for n-grams
+beginning at the sentence boundary. Each order estimates three
+discounts for counts of one, two, and at least three. The discount
+mass weights the next shorter history. [Heafield et al. (2013, §§3.2–3.5)](https://aclanthology.org/P13-2121/)
+
+The Python estimator reads each sentence once and holds the observed
+counts in memory. It uses fallback discounts when the count-of-counts
+estimates fall outside their admissible ranges or the requisite
+counts are missing. That case is common in a corpus with only a few
+sentences.
+
+```python
+from qvr_lm.ngram import BackoffNGram, fit_kneser_ney
+
+model = fit_kneser_ney(["the child slept", "the child woke", "the dog slept"], order=3)
+model.write_arpa("stories.arpa")
+reopened = BackoffNGram.read_arpa("stories.arpa")
+scores = reopened.token_scores("the dog woke")
+```
+
+The reader accepts text ARPA files, including files emitted by KenLM's
+`lmplz`. `token_scores` reports the base-10 log probability, the
+matched order after backoff, and the unknown-word flag, including a
+final end-of-sentence prediction by default. `log_mass` converts the
+sentence score to nats for [held-out evaluation](evaluation.qvr.md).
+[KenLM estimation guide](https://kheafield.com/code/kenlm/estimation/)

@@ -42,6 +42,11 @@ or [fine-tuning](lm/adaptation.qvr.md). The [main literate module](lm.qvr.md)
 relates the model families to their scoring rules. The [references](REFERENCES.md)
 are organized by the modeling or estimation problem they address.
 
+The [corpus example](lm/examples/corpus.qvr.md) trains a tokenizer on the
+training split, resumes a causal fit from its saved batch position, and
+writes held-out scores. The [evaluation module](lm/evaluation.qvr.md)
+covers corpus likelihood and named tasks from the LM Evaluation Harness.
+
 ## Add to a QVR project
 
 With the Quivers `layers` extra installed, run `qvr add lm` from a
@@ -55,7 +60,8 @@ the model or objective you need, for instance `import lm.strings as S` for
 whole-string probabilities or `import lm.objectives as O` for preference
 losses. The companion Python distribution, `qvr-lm`, provides the tensor
 and training interfaces. Its `checkpoints` extra installs Transformers,
-and its `adapters` extra adds parameter-efficient fine-tuning.
+its `adapters` extra adds parameter-efficient fine-tuning, and its
+`benchmarks` extra installs the LM Evaluation Harness integration.
 
 ## Train a model on complete strings
 
@@ -199,7 +205,7 @@ from those counts. [Inference and estimation with hidden structure](lm/structure
 ## Verification
 
 The package targets Quivers 0.88.0, verified on upstream `main` at
-`19e51df5e9776f9e4ae2b75f57aea8e74da4e8a8`. To regenerate the package
+`a4d730f5dab0b41b6b09da778e885c94c8e7ece1`. To regenerate the package
 lock with public-module checking, replay the build offline, and run the
 literate examples and independent numerical checks, use the commands below.
 
