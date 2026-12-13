@@ -66,6 +66,12 @@ positions enter the loss for a raw sentence, an instruction and response,
 or a pair of strings. The [categorical observation](lm/likelihood.qvr.md)
 scores those selected positions under a common Quivers program.
 
+The [corpus example](lm/examples/corpus.qvr.md) assigns documents to splits,
+trains a tokenizer, and resumes fitting a causal model after a completed
+batch. Use [held-out likelihood or a benchmark](lm/evaluation.qvr.md) to
+compare models trained on those data. The [n-gram module](lm/ngram.qvr.md)
+also describes the Python estimator and its ARPA interface.
+
 When weights are already available, the [checkpoint example](lm/examples/query.qvr.md)
 loads them through a runtime provider and the [adaptation module](lm/adaptation.qvr.md)
 measures a prediction before and after an update. The [feedback examples](lm/examples/feedback.qvr.md)

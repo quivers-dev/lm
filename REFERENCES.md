@@ -11,6 +11,7 @@ models give two conditions under which this probability is one.
 - Bengio, Ducharme, and Vincent (2000). A Neural Probabilistic Language Model. [Advances in Neural Information Processing Systems 13](https://papers.nips.cc/paper/2000/hash/728f206c2a01bf572b5940d7d9a8fa4c-Abstract.html).
 - Chen and Goodman (1996). An Empirical Study of Smoothing Techniques for Language Modeling. [ACL](https://aclanthology.org/P96-1041/).
 - Du et al. (2023). A Measure-Theoretic Characterization of Tight Language Models. [ACL](https://aclanthology.org/2023.acl-long.543/).
+- Heafield, Pouzyrevsky, Clark, and Koehn (2013). Scalable Modified Kneser-Ney Language Model Estimation. [ACL](https://aclanthology.org/P13-2121/).
 - Mikolov et al. (2010). Recurrent neural network based language model. [Interspeech](https://www.isca-archive.org/interspeech_2010/mikolov10_interspeech.html).
 
 A model can also assign probability to a string by marginalizing over a
