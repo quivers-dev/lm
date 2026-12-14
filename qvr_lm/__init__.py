@@ -21,6 +21,14 @@ from .distributions import (
     fit_strings,
 )
 from .model import Checkpoint
+from .surprisal import (
+    SurprisalProfile,
+    TextSurprisal,
+    renyi_entropy,
+    surprisal_profile,
+    text_surprisals,
+    whitespace_initial,
+)
 from .training import TokenTrainer, mask_tokens, span_corruption
 
 __all__ = [
@@ -35,6 +43,8 @@ __all__ = [
     "Mixture",
     "Preference",
     "SamplingLimit",
+    "SurprisalProfile",
+    "TextSurprisal",
     "TokenTrainer",
     "conditional_log_probs",
     "corpus_loss",
@@ -46,5 +56,9 @@ __all__ = [
     "fit_rewards",
     "fit_strings",
     "mask_tokens",
+    "renyi_entropy",
     "span_corruption",
+    "surprisal_profile",
+    "text_surprisals",
+    "whitespace_initial",
 ]

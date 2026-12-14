@@ -21,6 +21,20 @@ from .objectives import (
 
 
 def _compatible(policy, other):
+    """Require two checkpoints to share a task and a vocabulary.
+
+    Parameters
+    ----------
+    policy : Checkpoint
+        The model being trained.
+    other : Checkpoint
+        The reference or teacher.
+
+    Raises
+    ------
+    ValueError
+        If the tasks differ or the tokenizers map tokens to different IDs.
+    """
     if (
         policy.task != other.task
         or policy.tokenizer.get_vocab() != other.tokenizer.get_vocab()
@@ -29,6 +43,27 @@ def _compatible(policy, other):
 
 
 def _completion_scores(lm, batch, mean):
+    """Reduce token log probabilities to one score per completion.
+
+    Parameters
+    ----------
+    lm : Checkpoint
+        The model to score with.
+    batch : Batch
+        Inputs whose labels select the completion tokens.
+    mean : bool
+        Whether to divide each sum by its number of target tokens.
+
+    Returns
+    -------
+    torch.Tensor
+        Summed (or per-token mean) log probabilities in nats, shape `[batch]`.
+
+    Raises
+    ------
+    ValueError
+        If a row has no target token.
+    """
     logps, mask = lm.log_probs(batch)
     counts = mask.sum(-1)
     if (counts == 0).any():
@@ -39,7 +74,42 @@ def _completion_scores(lm, batch, mean):
 def preference_criterion(
     policy, reference, prompts, chosen, rejected, *, beta=0.1, method="dpo"
 ):
-    """Compute DPO, IPO or hinge loss over paired continuations of identical prompts."""
+    """Compute a paired preference loss over continuations of shared prompts.
+
+    Each prompt is paired with a chosen and a rejected continuation. Both are
+    scored by the policy (with gradients) and by the reference (in evaluation
+    mode, without gradients), and `preference_loss` is applied. DPO and hinge
+    use summed completion log probabilities. IPO uses per-token means.
+
+    Parameters
+    ----------
+    policy : Checkpoint
+        The causal or seq2seq model being trained.
+    reference : Checkpoint
+        A separate fixed snapshot with the same task and vocabulary.
+    prompts : str or Iterable[str]
+        Prompts or sources.
+    chosen : str or Iterable[str]
+        The preferred continuation of each prompt.
+    rejected : str or Iterable[str]
+        The other continuation of each prompt.
+    beta : float, default 0.1
+        Positive scale of the preference margin.
+    method : {"dpo", "ipo", "hinge"}, default "dpo"
+        Loss applied to the margin.
+
+    Returns
+    -------
+    torch.Tensor
+        Scalar differentiable loss on the policy's device.
+
+    Raises
+    ------
+    ValueError
+        If the checkpoints differ in task or vocabulary, share one model
+        object, or are masked, a completion has no target token, the batches
+        cannot be built, or `beta` or `method` is invalid.
+    """
     _compatible(policy, reference)
     if policy.model is reference.model:
         raise ValueError("the reference must be a separate snapshot of the policy")
@@ -66,7 +136,41 @@ def preference_criterion(
 def binary_feedback_criterion(
     policy, reference, prompts, responses, desirable, *, beta=0.1
 ):
-    """Fit unpaired binary labels; rotate responses across prompts for the KL estimate."""
+    """Compute the KTO loss on unpaired prompt-response feedback.
+
+    The divergence term is estimated on mismatched pairs: responses are
+    rotated by one position across prompts, and the estimate is the mean of
+    the policy's minus the reference's summed log probability on those pairs,
+    taken without gradients. `kto_loss` is then applied to the matched pairs.
+
+    Parameters
+    ----------
+    policy : Checkpoint
+        The causal or seq2seq model being trained.
+    reference : Checkpoint
+        A separate fixed snapshot with the same task and vocabulary.
+    prompts : Iterable[str]
+        At least two prompts.
+    responses : Iterable[str]
+        One response per prompt.
+    desirable : array-like of bool
+        One label per pair, true for a desirable response.
+    beta : float, default 0.1
+        Positive scale of the centered log ratio.
+
+    Returns
+    -------
+    torch.Tensor
+        Scalar differentiable loss on the policy's device.
+
+    Raises
+    ------
+    ValueError
+        If the checkpoints differ in task or vocabulary, share one model
+        object, or are masked, `prompts` or `responses` is a single string,
+        there are fewer than two pairs or the lengths differ, a response has
+        no target token, or the labels or `beta` are invalid.
+    """
     _compatible(policy, reference)
     if policy.task == "masked" or policy.model is reference.model:
         raise ValueError("use a generative policy and an independent reference")
@@ -91,7 +195,39 @@ def binary_feedback_criterion(
 
 
 def distill(student, teacher, batch, *, temperature=1.0, hard_weight=0.0):
-    """Mix teacher KL and supervised cross entropy over the same selected tokens."""
+    """Mix teacher KL and supervised cross entropy over the same tokens.
+
+    The loss is `hard_weight * CE + (1 - hard_weight) * KL`, where `KL` is
+    `distillation_loss` between the teacher's and the student's logits at the
+    supervised positions and `CE` is the mean cross entropy of the student
+    against the labels there. The teacher runs in evaluation mode without
+    gradients.
+
+    Parameters
+    ----------
+    student : Checkpoint
+        The model being trained.
+    teacher : Checkpoint
+        A separate model with the same task and vocabulary.
+    batch : Batch
+        Inputs and labels built for the shared task.
+    temperature : float, default 1.0
+        Positive softmax temperature of the KL term.
+    hard_weight : float, default 0.0
+        Weight of the cross-entropy term, in `[0, 1]`.
+
+    Returns
+    -------
+    torch.Tensor
+        Scalar differentiable loss.
+
+    Raises
+    ------
+    ValueError
+        If `hard_weight` is outside `[0, 1]`, the checkpoints differ in task or
+        vocabulary or share one model object, a row has no supervised
+        position, or `temperature` is not positive and finite.
+    """
     if not 0 <= hard_weight <= 1:
         raise ValueError("hard_weight must be in [0, 1]")
     _compatible(student, teacher)
@@ -109,15 +245,41 @@ def distill(student, teacher, batch, *, temperature=1.0, hard_weight=0.0):
 
 @dataclass(frozen=True)
 class Rollout:
+    """Sampled completions with the quantities needed for policy gradients.
+
+    Rows are ordered by prompt and then by sample, so row
+    `prompt * samples + sample` belongs to that pair.
+
+    Attributes
+    ----------
+    batch : Batch
+        Prompt and sampled tokens of every row. Labels are `IGNORE` on the
+        prompt and equal to the sampled tokens after it.
+    behavior_log_probs : torch.Tensor
+        Log probability in nats of each sampled token under the sampling
+        policy, shape `[rows, time - 1]`, aligned with the shifted positions
+        returned by `Checkpoint.log_probs` and zero elsewhere.
+    rewards : torch.Tensor
+        Finite rewards of shape `[prompts, samples]`.
+    completions : tuple[str, ...]
+        Decoded completion of each row.
+    """
+
     batch: Batch
     behavior_log_probs: torch.Tensor
     rewards: torch.Tensor
     completions: tuple[str, ...]
 
     def best_responses(self):
-        """Return the highest-reward token sequence per prompt as a supervised batch.
+        """Select the highest-reward completion of each prompt as a batch.
 
-        Ties retain the earliest sample. Prompt and padding labels remain excluded.
+        Ties keep the earliest sample. Prompt and padding labels stay excluded,
+        so the batch supervises the selected completions only.
+
+        Returns
+        -------
+        Batch
+            One row per prompt, taken from the rollout batch.
         """
         groups, samples = self.rewards.shape
         row = self.rewards.argmax(dim=1) + samples * torch.arange(
@@ -140,9 +302,43 @@ def sample_group(
     limit=32,
     generator=None,
 ):
-    """Draw untruncated categorical continuations, retaining each sampled token's log probability.
+    """Sample several completions per prompt and score them with a callback.
 
-    The callback receives the prompt and decoded completion. Rewards are grouped by prompt.
+    Tokens are drawn from the model's full next-token distribution (no
+    temperature, truncation, or other filtering), in evaluation mode without
+    gradients, and the log probability of every drawn token is recorded.
+    Sampling of a row ends when it draws an end-of-sequence ID, which is kept
+    as its last token, or after `limit` tokens. An empty encoded prompt is
+    replaced by the beginning-of-sequence token.
+
+    Parameters
+    ----------
+    lm : Checkpoint
+        A causal model.
+    prompts : str or Iterable[str]
+        Prompts, encoded without special tokens.
+    reward : Callable[[str, str], float]
+        Receives a prompt and a decoded completion (special tokens removed)
+        and returns a finite reward.
+    samples : int, default 4
+        Completions per prompt, at least two.
+    limit : int, default 32
+        Largest number of sampled tokens per completion.
+    generator : torch.Generator or None, default None
+        Source of randomness, on the model device.
+
+    Returns
+    -------
+    Rollout
+        The sampled rows, their behavior log probabilities, the rewards
+        grouped by prompt, and the decoded completions.
+
+    Raises
+    ------
+    ValueError
+        If the model is not causal, `samples` is not an `int` of at least two,
+        `limit` is not a positive `int`, a prompt is empty and the tokenizer
+        has no beginning-of-sequence token, or a reward is nonfinite.
     """
     if lm.task != "causal":
         raise ValueError("group sampling currently requires a causal language model")
@@ -211,9 +407,49 @@ def sample_group(
 def group_criterion(
     lm, rollout, *, method="grpo", clip=0.2, reference=None, kl_weight=0.0
 ):
-    """Clipped token policy objective with per-prompt advantages and optional reference KL.
+    """Compute a policy-gradient loss with per-prompt advantages.
 
-    Keep dropout disabled for the current policy when comparing it with sampling log probabilities.
+    Advantages come from `group_advantages` and are shared by all tokens of a
+    completion. Method `"grpo"` applies the clipped surrogate `policy_loss`
+    with sequence reduction. Method `"rloo"` applies `reinforce_loss` and
+    requires the current log probabilities to match the recorded ones. With a
+    positive `kl_weight`, the term
+
+        kl_weight * mean_rows(mean_tokens(exp(d) - 1 - d)),  d = log p_ref - log p
+
+    is added, a nonnegative per-token penalty that vanishes when the policy
+    agrees with the reference on the sampled tokens. The policy must be in
+    evaluation mode so that the likelihood ratio excludes dropout. Gradients
+    remain enabled.
+
+    Parameters
+    ----------
+    lm : Checkpoint
+        The causal policy being trained, in evaluation mode.
+    rollout : Rollout
+        Samples drawn with `sample_group`.
+    method : {"grpo", "rloo"}, default "grpo"
+        Advantage estimator and loss.
+    clip : float, default 0.2
+        Clipping radius of the surrogate, in `[0, 1)`. Unused for `"rloo"`.
+    reference : Checkpoint or None, default None
+        Separate fixed snapshot for the penalty term.
+    kl_weight : float, default 0.0
+        Nonnegative finite weight of the penalty term.
+
+    Returns
+    -------
+    torch.Tensor
+        Scalar differentiable loss.
+
+    Raises
+    ------
+    ValueError
+        If `kl_weight` is negative or nonfinite, or positive without a
+        reference, the model is in training mode, `method` is unknown, the
+        samples are not on-policy for `"rloo"` (tolerance `1e-5`), `clip` is
+        invalid, or the reference is incompatible or shares the policy's model
+        object.
     """
     if kl_weight < 0 or not isfinite(kl_weight) or (kl_weight and reference is None):
         raise ValueError("a positive finite KL weight requires a reference")
@@ -245,9 +481,45 @@ def group_criterion(
 
 
 class ActorCritic(torch.nn.Module):
-    """A causal LM and a scalar value head on the hidden state before each action."""
+    """A causal language model with a scalar value head.
+
+    The value head is a linear map from the final hidden state at each
+    position, the state before the next token (action) is chosen.
+
+    Parameters
+    ----------
+    policy : Checkpoint
+        A causal checkpoint whose model configuration defines `hidden_size`.
+
+    Attributes
+    ----------
+    policy : Checkpoint
+        The wrapped checkpoint.
+    actor : torch.nn.Module
+        The checkpoint's network, registered as a submodule.
+    value_head : torch.nn.Linear
+        Map from `hidden_size` to one value, on the policy's device and in the
+        dtype of its output embedding.
+
+    Raises
+    ------
+    ValueError
+        If the checkpoint is not causal.
+    """
 
     def __init__(self, policy):
+        """Register the actor and create the value head.
+
+        Parameters
+        ----------
+        policy : Checkpoint
+            A causal checkpoint whose model configuration defines `hidden_size`.
+
+        Raises
+        ------
+        ValueError
+            If the checkpoint is not causal.
+        """
         super().__init__()
         if policy.task != "causal":
             raise ValueError("ActorCritic requires a causal language model")
@@ -262,6 +534,20 @@ class ActorCritic(torch.nn.Module):
         )
 
     def forward(self, batch):
+        """Compute the critic value of the state before each action.
+
+        Parameters
+        ----------
+        batch : Batch
+            Inputs of shape `[batch, time]`. It is moved to the policy's device.
+
+        Returns
+        -------
+        torch.Tensor
+            Values in `float32` of shape `[batch, time - 1]`. Entry `t` is read
+            from the final hidden state at input position `t`, which predicts
+            token `t + 1`.
+        """
         batch = batch.to(self.policy.device)
         output = self.actor(
             input_ids=batch.input_ids,
@@ -273,6 +559,21 @@ class ActorCritic(torch.nn.Module):
 
 @dataclass(frozen=True)
 class PPOTargets:
+    """Fixed targets computed from one rollout for PPO updates.
+
+    Attributes
+    ----------
+    rollout : Rollout
+        The samples the targets belong to.
+    old_values : torch.Tensor
+        Critic values at collection time, shape `[rows, time - 1]`.
+    advantages : torch.Tensor
+        Generalized advantage estimates of the same shape, zero outside the
+        generated tokens.
+    returns : torch.Tensor
+        Critic regression targets of the same shape.
+    """
+
     rollout: Rollout
     old_values: torch.Tensor
     advantages: torch.Tensor
@@ -282,7 +583,42 @@ class PPOTargets:
 def ppo_targets(
     actor_critic, rollout, *, gamma=1.0, gae_lambda=0.95, reference=None, kl_weight=0.0
 ):
-    """Assign the scalar reward to the final generated token of each finite-horizon rollout."""
+    """Compute advantages and critic targets for one rollout.
+
+    Each row is a finite-horizon episode whose scalar reward is assigned to
+    its last generated token. With a positive `kl_weight`, every generated
+    token additionally receives the reward
+    `-kl_weight * (log p_behavior - log p_ref)`. Values come from the critic in
+    evaluation mode without gradients, and `generalized_advantages` is applied
+    with a zero bootstrap.
+
+    Parameters
+    ----------
+    actor_critic : ActorCritic
+        The policy and critic.
+    rollout : Rollout
+        Samples drawn with `sample_group`.
+    gamma : float, default 1.0
+        Discount factor in `[0, 1]`.
+    gae_lambda : float, default 0.95
+        Trace decay in `[0, 1]`.
+    reference : Checkpoint or None, default None
+        Separate fixed snapshot for the per-token penalty.
+    kl_weight : float, default 0.0
+        Nonnegative finite weight of the penalty.
+
+    Returns
+    -------
+    PPOTargets
+        The rollout with the collection-time values, advantages, and returns.
+
+    Raises
+    ------
+    ValueError
+        If `kl_weight` is negative or nonfinite, or positive without a
+        reference, the reference is incompatible or shares the actor's model
+        object, or the inputs of `generalized_advantages` are invalid.
+    """
     if kl_weight < 0 or not isfinite(kl_weight) or (kl_weight and reference is None):
         raise ValueError("a positive finite KL weight requires a reference")
     with evaluating(actor_critic):
@@ -309,7 +645,35 @@ def ppo_targets(
 
 
 def ppo_criterion(actor_critic, targets, *, clip=0.2, value_weight=0.5):
-    """Optimize the clipped policy and value losses against fixed rollout targets."""
+    """Compute the clipped PPO loss against fixed rollout targets.
+
+    The loss is `policy_loss + value_weight * value_loss`. The policy term is
+    the clipped surrogate with token reduction. The value term is clipped
+    around the collection-time values with the same radius. The actor must be
+    in evaluation mode so that likelihood ratios exclude dropout.
+
+    Parameters
+    ----------
+    actor_critic : ActorCritic
+        The policy and critic being trained.
+    targets : PPOTargets
+        Output of `ppo_targets` for the rollout.
+    clip : float, default 0.2
+        Clipping radius for both terms, in `[0, 1)`.
+    value_weight : float, default 0.5
+        Nonnegative finite weight of the value term.
+
+    Returns
+    -------
+    torch.Tensor
+        Scalar differentiable loss.
+
+    Raises
+    ------
+    ValueError
+        If `value_weight` is negative or nonfinite, the actor is in training
+        mode, or `clip` or the targets are invalid.
+    """
     if not isfinite(value_weight) or value_weight < 0:
         raise ValueError("value_weight must be nonnegative and finite")
     if actor_critic.actor.training:

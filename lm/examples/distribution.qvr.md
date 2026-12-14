@@ -1,8 +1,33 @@
 # Conditioning a string model on a finite event
 
-The lexicon contains the empty string and two words. The
-[distribution module](../distribution.qvr.md) can evaluate a corpus or
-condition on a set of candidates given a function that returns the log probability of each candidate string.
+The operations of the [distribution module](../distribution.qvr.md)
+require only a function that returns the log probability of a candidate
+string. This example supplies such a function for a lexicon of three
+strings, small enough that conditioning and corpus likelihood can be
+checked by hand, and then fits a trainable model over the same strings in
+Python.
+
+## A three-string lexicon
+
+Let the lexicon $p$ assign probability $1/4$ to *sleep*, $1/2$ to
+*slept*, $1/4$ to the empty string, and zero to everything else. For a
+finite event $A$,
+
+$$p(x\mid A)=\frac{p(x)\,[x\in A]}{\sum_{y\in A}p(y)}.$$
+
+An event is a set, so listing *slept* twice among the alternatives does
+not count it twice, and
+
+$$p(\textit{slept}\mid\{\textit{sleep},\textit{slept}\})=\frac{1/2}{1/4+1/2}=\frac{2}{3}.$$
+
+A string outside the event has conditional probability zero, even when
+its unconditional probability is positive, and conditioning on the empty
+event is undefined.
+
+A corpus is a list and keeps its repetitions. Two observations of
+*slept* have joint probability $(1/2)^2=1/4$, a corpus that contains the
+impossible string *wake* has no log probability, and the empty corpus
+has log probability zero.
 
 ```qvr
 import std.data as D
@@ -59,10 +84,17 @@ test "a corpus retains repeated strings and can contain an impossible observatio
     expect empty_corpus() == D.Some(0.0)
 ```
 
-The same operations work with a Python scorer. Here the support is small
-enough to normalize one trainable weight per string. The optimizer sees three
-corpus observations in each step. The reference retains its initial parameters
-while the preference update increases the relative mass of *slept*.
+## Fitting the lexicon
+
+The same operations accept a Python scorer. When the support is as small
+as this one, a model can hold one trainable weight $\theta_x$ per string
+and normalize exactly, $p_\theta(x)=e^{\theta_x}/\sum_y e^{\theta_y}$.
+Below, each optimizer step sees a corpus of three observations, two of
+*slept* and one of *sleep*. A
+[preference update](../objectives.qvr.md#two-responses-to-the-same-prompt)
+against a frozen copy of the fitted model then raises the mass of
+*slept* relative to *sleep*, and the reference retains the parameters it
+had when copied.
 
 ```python
 from copy import deepcopy
@@ -76,3 +108,8 @@ reference = deepcopy(model)
 fit_preferences(model, reference, [[Preference("slept", "sleep")]], learning_rate=0.02)
 probabilities = conditional_log_probs(model, ["sleep", "slept"]).exp()
 ```
+
+The [fitting section](../distribution.qvr.md#fitting-a-user-defined-distribution)
+of the distribution module states what a model must provide for these
+routines, and the [string examples](strings.qvr.md) build a model whose
+support is infinite.

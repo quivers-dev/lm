@@ -3,22 +3,50 @@
 Consider strings of length at least two, each containing only *a* or only
 *b*. Once we know which kind of string we have, its first token gives us
 no further information about its second. If we do not know the kind,
-observing the first token identifies the second.
+observing the first token identifies the second. The tokens are thus
+dependent, though no token need be generated from the ones before it.
 
-We can capture this dependence by choosing one latent class for an entire
-string. We draw its length $L$ from a geometric distribution with stopping
-probability $s$, choose a class $k$ with probability $w_k$, and draw each of
-its $L$ tokens independently from the categorical distribution $e_k$.
-The class is independent of length. The resulting model assigns an empty
-string probability $s$, regardless of how the classes distribute their
-probability across tokens.
+We capture this dependence with a *latent-class string model*, a
+[mixture](https://en.wikipedia.org/wiki/Mixture_model) in which one class
+is drawn for the whole string. Its string probability is a finite sum
+over classes, so the model is normalized exactly and requires no
+left-to-right factorization. This module defines the model, validates its
+parameters, computes string probabilities in ordinary and log space, and
+samples from it. The [worked examples](examples/strings.qvr.md) check each
+operation against values computed by hand.
 
-Gu and colleagues use related conditional independence assumptions for
-translation. They predict how many target positions each source token
-accounts for, then condition every target position on this shared
-assignment. Here the latent structure is just a class. We can thus sum
-over all its values to obtain the probability of a particular string,
-even when two classes could both have generated it. [Gu et al. (2018, §3.3)](https://arxiv.org/abs/1711.02281)
+## The model
+
+Let $V$ be the vocabulary size and $K$ the number of classes. The
+parameters are a stopping probability $s\in(0,1]$, class weights
+$\pi\in\Delta^{K-1}$, and for each class $k$ an emission distribution
+$e_k\in\Delta^{V-1}$. A string is generated in three independent steps:
+
+1. Draw a length $L$ from the
+   [geometric distribution](https://en.wikipedia.org/wiki/Geometric_distribution)
+   $P(L=n)=s(1-s)^n$ on $n\geq 0$.
+2. Draw a class $k$ with probability $\pi_k$.
+3. Draw each of the $L$ tokens independently from $e_k$.
+
+The probability of $w=w_1\cdots w_n$ is thus
+
+$$p(w)=s(1-s)^{n}\sum_{k=1}^{K}\pi_k\prod_{t=1}^{n}e_k(w_t).$$
+
+[Gu et al. (2018)](https://doi.org/10.48550/arXiv.1711.02281) use related conditional independence
+assumptions for translation: they predict how many target positions each
+source token accounts for and then condition every target position on
+that shared assignment. Here the latent structure is only a class, and so
+the sum over its values is cheap enough to compute exactly, even when two
+classes could both have generated the string.
+
+The function {qvr:ref}`make` accepts nonnegative relative class weights with
+positive total and normalizes them, dividing first by the largest weight
+so that the sum cannot overflow. Token IDs index each emission row from
+zero. Every row must have the same positive width, contain probabilities,
+and sum to one within $10^{-6}$, after which it is divided by its sum. A
+rounded row thus receives the same treatment when we score a string as
+when we draw one. {qvr:ref}`make` returns `D.None` for parameters that violate any
+of these conditions.
 
 ```qvr
 import std.data as D
@@ -99,19 +127,21 @@ export define make(stop : Real, weights : D.List[Real], emissions : D.List[D.Lis
         return D.None
 ```
 
-The components share a vocabulary whose token IDs index the emission
-probabilities from zero. {qvr:ref}`make` accepts nonnegative relative
-class weights with positive total mass. Each emission row specifies one
-probability per token and must sum to one within $10^{-6}$, after which
-we divide it by its sum. Thus a rounded row receives the same treatment
-when we score a string as when we draw one.
-
 ## From length to string probability
 
-For $L\geq 0$, the length distribution assigns mass $s(1-s)^L$.
-At any given length, summing the string probabilities over all possible
-strings sums each class's product distribution to one. Summing over
-lengths then gives the geometric series with sum one.
+The model is a language model for every admissible parameter setting. At a
+fixed length $n$, each class's product distribution sums to one over
+$\Sigma^n$, so
+
+$$\sum_{w\in\Sigma^n}p(w)=s(1-s)^n\sum_k\pi_k=s(1-s)^n,$$
+
+and summing the geometric series over $n\geq 0$ gives one. In particular,
+the empty string has probability $s$ regardless of how the classes
+distribute their mass over tokens, and the expected length is $(1-s)/s$.
+
+The function {qvr:ref}`length_mass` evaluates $s(1-s)^n$ by repeated squaring, and
+{qvr:ref}`probability` multiplies it by the mixture of the class products. A token
+outside the vocabulary has probability zero under every class.
 
 ```qvr
 define power(base : Real, exponent : Int) : Real !{} =
@@ -160,11 +190,17 @@ export define probability(model : Model, tokens : D.List[Int]) : Real !{} =
     return length * emissions
 ```
 
-For a long string, a class may assign positive mass to every emission even
-when their product underflows. {qvr:ref}`log_probability` sums the token log
-probabilities within each class and combines the class contributions by
-log-sum-exp. It returns `None` for a string with zero probability, including
-one with a token outside the vocabulary.
+For a long string, a class may assign positive probability to every token
+even when the product underflows. The function {qvr:ref}`log_probability` instead
+computes
+
+$$\log p(w)=\log s+n\log(1-s)+\log\sum_{k}\exp\Bigl(\log\pi_k+\sum_{t=1}^{n}\log e_k(w_t)\Bigr),$$
+
+combining the class terms by the same stable log-sum-exp as
+[`lm.distribution.log_add`](distribution.qvr.md). It returns `D.None` for a
+string with probability zero: one that contains a token outside the
+vocabulary, one to which every positively weighted class assigns a zero
+emission, or a nonempty string when $s=1$.
 
 ```qvr
 define log_emissions(row : D.List[Real], tokens : D.List[Int], acc : Real) : D.Option[Real] !{} =
@@ -222,12 +258,21 @@ export define log_probability(model : Model, tokens : D.List[Int]) : D.Option[Re
 
 ## Drawing a string
 
-To sample, pass a computation `uniform(i)` that returns independent
-uniform draws in $[0,1)$ at successive integer addresses starting at zero.
-We first count the number of unsuccessful stopping trials, then draw a
-class once and use that class's emission probabilities at every position.
-For a deterministic check, we can substitute a fixed sequence of draws
-and inspect the resulting string, as in the [sampling examples](examples/strings.qvr.md).
+Sampling follows the generative steps by
+[inverse transform](https://en.wikipedia.org/wiki/Inverse_transform_sampling).
+The caller passes a computation `uniform(i)` that returns independent
+uniform draws in $[0,1)$ at successive integer addresses starting at
+zero. Addresses $0,\ldots,n$ are stopping trials: the length is the
+number $n$ of trials with $u\geq s$ before the first with $u<s$. Address
+$n+1$ selects the class, and addresses $n+2,\ldots,2n+1$ select the
+tokens. A categorical draw returns the first index whose cumulative
+probability exceeds $u$, and when rounding leaves the cumulative sum just
+short of $u$, the last index with positive probability.
+
+Because the uniforms are addressed, a deterministic sequence can be
+replayed and the resulting string inspected, as in the
+[sampling examples](examples/strings.qvr.md). A draw outside $[0,1)$
+yields `D.None`.
 
 ```qvr
 define pick(row : D.List[Real], u : Real, index : Int, last : Int) : Int !{} =
@@ -294,9 +339,11 @@ export define sample_string(model : Model, uniform : Int -> Real !{| rho}) : D.O
                 return D.None
 ```
 
-A QVR model can instead draw from its random effect. Each request for the
-next uniform occurs in the call frame of the position that needs it, so a
-handler can sample a new value at each request.
+A QVR model can instead draw from its
+[random effect](https://quivers.dev/reference/qvr/effects-and-handlers/).
+Each request for the next uniform occurs in the call frame of the
+position that needs it, so a handler can sample a fresh value at each
+request.
 
 ```qvr
 export instance source : Random
@@ -307,3 +354,14 @@ define draw_uniform(i : Int) : Real !{source} =
 export define draw(model : Model) : D.Option[D.List[Int]] !{source} =
     sample_string(model, draw_uniform)
 ```
+
+The latent class is the simplest structure that makes tokens dependent
+without ordering them. The [structured models](structured.qvr.md) replace
+it with a state path or a parse tree and replace the sum over classes with
+the forward or inside recursion, and the
+[diffusion model](diffusion.qvr.md) replaces the geometric length law with
+a learned categorical one.
+
+## References
+
+- Gu, J., Bradbury, J., Xiong, C., Li, V. O. K., & Socher, R. (2018). Non-autoregressive neural machine translation. In *6th International Conference on Learning Representations*. [doi:10.48550/arXiv.1711.02281](https://doi.org/10.48550/arXiv.1711.02281)

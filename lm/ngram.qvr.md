@@ -1,18 +1,47 @@
 # How much of the preceding sentence does a count model retain?
 
 Suppose that *the dog sleeps* and *the child sleeps* are equally frequent.
-A bigram model can distinguish the two histories when it predicts *sleeps*,
-but once it has seen *sleeps*, both sentences have the same distribution
-over continuations. In a model of order $n$, this equivalence holds for any
-two histories with the same final $n-1$ tokens. The [counts in a
-two-sentence corpus](examples/counts.qvr.md) give explicit probabilities
-for such histories. A [recurrent model](recurrent.qvr.md) can distinguish
-longer histories through its hidden state.
+A bigram model can distinguish the two histories when it predicts
+*sleeps*, but once it has seen *sleeps*, both sentences have the same
+distribution over continuations. An *n-gram model* of order $n$ makes
+this equivalence its defining assumption: the next token depends on the
+prefix only through its final $n-1$ tokens,
+
+$$p(w_t\mid w_{<t})=p(w_t\mid w_{t-n+1}\cdots w_{t-1}).$$
+
+The conditional distributions can then be estimated from counts, and the
+estimation problem becomes one of *smoothing*: deciding how much
+probability an estimator should reserve for continuations it has not
+observed after a history, and how to divide it among them.
+
+This module provides three estimators that answer the smoothing question
+differently: (i) additive smoothing, which reserves the same mass for
+every unseen continuation; (ii) one-count smoothing, which interpolates
+with shorter histories in proportion to how many continuations were seen
+exactly once; and (iii) in Python, interpolated modified Kneser–Ney
+smoothing, read and written in the ARPA format. We define the counts, then
+each estimator, and then the condition under which all three are tight.
+The [counts example](examples/counts.qvr.md) evaluates the first two by
+hand on a two-sentence corpus.
+
+## Counting predictions
 
 We count the end of each sentence as one prediction, including when the
 sentence is empty. For a vocabulary of size $V$, the ordinary tokens have
-IDs from $0$ through $V-1$ and the end of the sentence has ID $V$. The
-empty history identifies the start of a sentence for orders above one.
+IDs $0,\ldots,V-1$ and the end of the sentence has ID $V$, so every
+history has $V+1$ possible continuations. A sentence of $n$ tokens thus
+contributes $n+1$ predictions, and a token outside the vocabulary makes
+the whole corpus invalid.
+
+For a history $h$ and a continuation $w$, let $c(h,w)$ be the number of
+predictions of $w$ after $h$ and let $c(h)=\sum_w c(h,w)$ be the number of
+predictions after $h$. A `Counts` record stores both tables as
+[finite maps](https://quivers.dev/reference/stdlib/data.qvr/). Each
+history is stored in reverse order, so that appending the latest token
+places it at the head of the list and truncation to $n-1$ tokens is a
+`take`. The public scoring functions accept sentences and prefixes in
+reading order. At the start of a sentence the history is empty, and it
+grows until it reaches $n-1$ tokens.
 
 ```qvr
 import std.data as D
@@ -46,18 +75,12 @@ define add_sentence(order : Int, vocabulary : Int, counts : Counts, history : D.
                 add_sentence(order, vocabulary, updated, context, tail)
 ```
 
-## Estimating the conditional distribution
-
-The entry for a history $h$ holds its number of predictions $c(h)$.
-The entry for a token $w$ and that history holds $c(h,w)$, the number of
-those predictions whose observed continuation was $w$. We store each
-history in reverse order so that adding the latest token places it at the
-head of the list. The public scoring functions take sentences and prefixes
-in reading order.
-
-Given a second corpus encoded with the same vocabulary, {qvr:ref}`update`
-adds its counts to those from the first. Thus a corpus may be divided into
-batches at sentence boundaries without changing the estimated distribution.
+Counts are additive over corpora. Given a second corpus encoded with the
+same vocabulary, {qvr:ref}`update` adds its counts to those already in the
+model, and so a corpus may be divided into batches at sentence boundaries
+without changing the estimate. {qvr:ref}`fit` starts from empty tables and
+requires an order of at least one, a nonempty vocabulary, and a finite
+positive smoothing constant.
 
 ```qvr
 define accumulate(order : Int, vocabulary : Int, counts : Counts, sentences : D.List[D.List[Int]]) : D.Option[Counts] !{} =
@@ -93,18 +116,24 @@ define positive_finite(value : Real) : Bool !{} =
     return value > 0.0 && (value - value) == 0.0
 ```
 
-## Scoring a continuation
+## Additive smoothing
 
-Additive smoothing assigns each possible outcome a pseudocount of
-$\alpha>0$, yielding $(c(h,w)+\alpha)/(c(h)+(V+1)\alpha)$. This gives
-probability $1/(V+1)$ to each continuation of a history absent from
-training. Thus two tokens absent after a given history receive the same
+[Additive smoothing](https://en.wikipedia.org/wiki/Additive_smoothing)
+assigns each possible continuation a pseudocount $\alpha>0$:
+
+$$p_\alpha(w\mid h)=\frac{c(h,w)+\alpha}{c(h)+(V+1)\alpha}.$$
+
+A history absent from training gives each continuation probability
+$1/(V+1)$. Two tokens absent after a given history also receive the same
 probability there, even if one occurs much more often elsewhere in the
-corpus. [Chen and Goodman (1996, §§1.1–2)](https://aclanthology.org/P96-1041/)
+corpus, which is the limitation the interpolated estimators address
+([Chen and Goodman, 1996](https://doi.org/10.3115/981863.981904)). For $\alpha>1$ the implementation
+divides the numerator and the denominator by $\alpha$, which leaves the
+ratio unchanged and keeps a very large pseudocount from overflowing.
 
-To include unknown words in this distribution, reserve an ordinary token ID
-for them when encoding the corpus. The model can then learn which histories
-tend to precede a word outside the vocabulary.
+To include unknown words in this distribution, reserve an ordinary token
+ID for them when encoding the corpus. The model can then learn which
+histories tend to precede a word outside the vocabulary.
 
 ```qvr
 define conditional(model : Model, history : D.List[Int], token : Int) : Real !{} =
@@ -139,10 +168,14 @@ export define probability(model : Model, prefix : D.List[Int], token : Int) : D.
                 return D.Some(p)
 ```
 
-The log probability of a complete sentence includes one final term for its
-end. Summing the individual log probabilities also allows us to score a
-long sentence whose probability would underflow in floating point if we
-multiplied the terms first.
+The log probability of a complete sentence is the sum of its $n+1$ log
+conditionals, the last of which is the prediction of the end:
+
+$$\log p(w)=\sum_{t=1}^{n}\log p_\alpha(w_t\mid h_t)+\log p_\alpha(V\mid h_{n+1}),$$
+
+where $h_t$ is the truncated history before position $t$. Summing logs
+also lets us score a sentence whose probability would underflow as a
+product.
 
 ```qvr
 export define log_probability(model : Model, sentence : D.List[Int]) : D.Option[Real] !{} =
@@ -164,23 +197,33 @@ where
 
 ## Interpolating successively shorter histories
 
-Suppose a history occurs ten times. If all ten continuations differ, the
-observed frequencies give us less reason to expect another occurrence of
-a particular continuation than if all ten instances have the same
-continuation. In *one-count smoothing*, the number of successor types seen
-exactly once after $h$, denoted $n_1(h)$, determines how strongly to weight
-observations from shorter histories. Let $a_h=\gamma(n_1(h)+\beta)$.
-The estimated probability of $w$ after $h$ is
-$(c(h,w)+a_h p(w\mid h'))/(c(h)+a_h)$, where $h'$ drops the oldest token.
-For the empty history the lower-order distribution is uniform over the
-vocabulary and the end token. An unobserved history inherits its estimate
-from the next shorter history. [Chen and Goodman (1996, §§3.2, 4.2.6)](https://aclanthology.org/P96-1041/)
+Suppose that a history occurs ten times. If all ten continuations differ,
+the observed frequencies give us less reason to expect another occurrence
+of a particular continuation than if all ten are the same. In *one-count
+smoothing*, the number of continuation types seen exactly once after $h$,
 
-The estimator counts every suffix of a history, padding the start of a
-sentence with $n-1$ boundary markers. Only ordinary tokens and the end
-token can be predicted. The two positive smoothing parameters are shared
-across orders here. To choose their values on held-out sentences, compare
-the summed log probabilities returned by `one_count_log_probability`.
+$$n_1(h)=\bigl|\{w : c(h,w)=1\}\bigr|,$$
+
+determines how strongly to weight the distribution of the next shorter
+history $h'$, which drops the oldest token of $h$
+([Chen and Goodman, 1996](https://doi.org/10.3115/981863.981904)). With parameters $\beta,\gamma>0$ and
+$a_h=\gamma\,(n_1(h)+\beta)$,
+
+$$p_1(w\mid h)=\frac{c(h,w)+a_h\,p_1(w\mid h')}{c(h)+a_h}.$$
+
+The recursion ends at the empty history, whose lower-order distribution
+is uniform over the $V+1$ continuations. A history with $c(h)=0$ inherits
+the estimate of $h'$ unchanged. Each level is a convex combination of the
+relative frequency $c(h,w)/c(h)$ and the lower-order estimate with weight
+$a_h/(c(h)+a_h)$ on the latter, so $p_1(\cdot\mid h)$ is a distribution
+whenever $p_1(\cdot\mid h')$ is.
+
+Unlike the additive model, this estimator counts every suffix of a
+history, padding the start of a sentence with $n-1$ boundary markers with
+ID $-1$. Only ordinary tokens and the end can be predicted. The two
+smoothing parameters are shared across orders. To choose their values on
+held-out sentences, compare the summed log probabilities returned by
+{qvr:ref}`one_count_log_probability`.
 
 ```qvr
 export record OneCount {order : Int, vocabulary : Int, beta : Real, gamma : Real, counts : Counts, singletons : D.FiniteMap[D.List[Int], Int]}
@@ -243,10 +286,10 @@ export define fit_one_count(order : Int, vocabulary : Int, beta : Real, gamma : 
         return D.None
 ```
 
-On the first observation of $(h,w)$ the number of singletons increases
-by one, and on the second it decreases by one. Further occurrences
-increase the count of $(h,w)$ alone. Tracking these changes during
-training allows a query to visit just the suffixes of its own history.
+The singleton counts are maintained online. The first observation of
+$(h,w)$ increases $n_1(h)$ by one and the second decreases it by one,
+while later observations change only $c(h,w)$. A query thus visits only
+the suffixes of its own history, in time linear in the order.
 
 ```qvr
 define one_count_estimate(model : OneCount, history : D.List[Int], token : Int) : Real !{} =
@@ -305,27 +348,51 @@ where
                     score_from(next, tail, total + log(p))
 ```
 
+## Tightness
+
 For either estimator, every history assigns positive probability to the
-end token. Since a finite vocabulary and fixed order admit only finitely
-many histories, these probabilities have a positive minimum. Thus both
-estimators terminate with probability one, a special case of the
-finite-state criterion for tightness. [Du et al. (2023, Thm. 5.3)](https://aclanthology.org/2023.acl-long.543/)
+end of the sentence. A finite vocabulary and a fixed order admit only
+finitely many histories, so these probabilities have a positive minimum
+$\epsilon$, and the probability of continuing for $m$ more tokens is at
+most $(1-\epsilon)^m$. Both estimators thus define language models, a
+special case of the finite-state criterion for tightness
+([Du et al., 2023, Theorem 5.3](https://doi.org/10.18653/v1/2023.acl-long.543)).
 
 ## Modified Kneser–Ney and ARPA files
 
-When the context *the child* is unseen, an estimator can consult how
-widely *slept* occurs across left contexts. In modified Kneser–Ney
-smoothing, lower orders use the number of distinct predecessors of
-an n-gram, with raw counts at the highest order and for n-grams
-beginning at the sentence boundary. Each order estimates three
-discounts for counts of one, two, and at least three. The discount
-mass weights the next shorter history. [Heafield et al. (2013, §§3.2–3.5)](https://aclanthology.org/P13-2121/)
+When the context *the child* has not been seen before *slept*, an
+estimator can ask how widely *slept* occurs across left contexts instead
+of how often it occurs. In
+[Kneser–Ney smoothing](https://en.wikipedia.org/wiki/Kneser%E2%80%93Ney_smoothing),
+the lower orders replace the raw count of an n-gram $g$ with its
+*continuation count* $N_{1+}(\bullet\,g)$, the number of distinct tokens
+that precede $g$. Raw counts are kept at the highest order and for
+n-grams that begin at the sentence boundary, which have no left context
+([Heafield et al., 2013](https://aclanthology.org/P13-2121/)).
 
-The Python estimator reads each sentence once and holds the observed
-counts in memory. It uses fallback discounts when the count-of-counts
-estimates fall outside their admissible ranges or the requisite
-counts are missing. That case is common in a corpus with only a few
-sentences.
+The *modified* variant uses three discounts per order, for counts of one,
+two, and at least three ([Chen and Goodman, 1999](https://doi.org/10.1006/csla.1999.0128)). With
+$n_k$ the number of n-grams of that order whose adjusted count is $k$ and
+$Y=n_1/(n_1+2n_2)$,
+
+$$D_1=1-2Y\frac{n_2}{n_1},\qquad D_2=2-3Y\frac{n_3}{n_2},\qquad D_{3+}=3-4Y\frac{n_4}{n_3}.$$
+
+Writing $c$ for the adjusted counts, $D(c)$ for the discount that applies
+to a count, and $c(h\,\bullet)=\sum_w c(hw)$, the interpolated estimate is
+
+$$p_{\mathrm{KN}}(w\mid h)=\frac{c(hw)-D(c(hw))}{c(h\,\bullet)}+\gamma(h)\,p_{\mathrm{KN}}(w\mid h'),\qquad \gamma(h)=\frac{\sum_{w}D(c(hw))}{c(h\,\bullet)},$$
+
+so that the mass removed by discounting is exactly the weight given to
+the shorter history. The unigram level interpolates with the uniform
+distribution over the observed vocabulary and an unknown-word token,
+which receives the unigram discount mass.
+
+The Python estimator `fit_kneser_ney` in
+[`qvr_lm.ngram`](../qvr_lm/ngram.py) reads each sentence once and holds
+the counts in memory. When some $n_k$ is zero for $k\leq 4$, or an
+estimated discount falls outside $(0,k)$, it uses the fallback discounts
+$(0.5, 1, 1.5)$ for that order. That case is common in a corpus of only a
+few sentences.
 
 ```python
 from qvr_lm.ngram import BackoffNGram, fit_kneser_ney
@@ -336,9 +403,39 @@ reopened = BackoffNGram.read_arpa("stories.arpa")
 scores = reopened.token_scores("the dog woke")
 ```
 
-The reader accepts text ARPA files, including files emitted by KenLM's
-`lmplz`. `token_scores` reports the base-10 log probability, the
-matched order after backoff, and the unknown-word flag, including a
-final end-of-sentence prediction by default. `log_mass` converts the
-sentence score to nats for [held-out evaluation](evaluation.qvr.md).
-[KenLM estimation guide](https://kheafield.com/code/kenlm/estimation/)
+An [ARPA file](https://cmusphinx.github.io/wiki/arpaformat/) lists, for
+each stored n-gram $hw$, the base-10 logarithm of $p(w\mid h)$ and, for
+each stored history, the base-10 logarithm of a backoff weight $b(h)$. A
+query follows the backoff recursion of [Katz (1987)](https://doi.org/10.1109/TASSP.1987.1165125):
+
+$$p(w\mid h)=\begin{cases}p_{\mathrm{stored}}(w\mid h) & \text{if } hw \text{ is listed,}\\ b(h)\,p(w\mid h') & \text{otherwise,}\end{cases}$$
+
+with $b(h)=1$ for an unlisted history. Storing the interpolated
+probability for each seen n-gram and $\gamma(h)$ as the backoff weight
+makes this recursion reproduce the interpolated estimate, since an unseen
+continuation receives only the lower-order term. A word outside the
+vocabulary is scored as the unknown-word token.
+
+`BackoffNGram.read_arpa` accepts text ARPA files, including files emitted
+by KenLM's [`lmplz`](https://kheafield.com/code/kenlm/estimation/), and
+checks the section counts against the header. `token_scores` reports for
+each token the base-10 log probability, the order of the n-gram that
+matched after backoff, and whether the token was out of vocabulary, with
+a final end-of-sentence prediction by default. `log_mass` multiplies the
+sentence score by $\log 10$ to give nats, the unit of the
+[held-out evaluation](evaluation.qvr.md).
+
+A count model's next-token distribution has the form that the
+[autoregressive module](autoregressive.qvr.md) and the
+[surprisal module](surprisal.qvr.md) expect, and the
+[surprisal example](examples/surprisal.qvr.md) passes a fitted model to
+both. The [recurrent model](recurrent.qvr.md) removes the bound on the
+history by replacing the table of counts with a learned state.
+
+## References
+
+- Chen, S. F., & Goodman, J. (1996). An empirical study of smoothing techniques for language modeling. In *Proceedings of the 34th Annual Meeting of the Association for Computational Linguistics*, 310–318. [doi:10.3115/981863.981904](https://doi.org/10.3115/981863.981904)
+- Chen, S. F., & Goodman, J. (1999). An empirical study of smoothing techniques for language modeling. *Computer Speech & Language*, 13(4), 359–393. [doi:10.1006/csla.1999.0128](https://doi.org/10.1006/csla.1999.0128)
+- Du, L., Torroba Hennigen, L., Pimentel, T., Meister, C., Eisner, J., & Cotterell, R. (2023). A measure-theoretic characterization of tight language models. In *Proceedings of the 61st Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers)*, 9744–9770. [doi:10.18653/v1/2023.acl-long.543](https://doi.org/10.18653/v1/2023.acl-long.543)
+- Heafield, K., Pouzyrevsky, I., Clark, J. H., & Koehn, P. (2013). Scalable modified Kneser-Ney language model estimation. In *Proceedings of the 51st Annual Meeting of the Association for Computational Linguistics (Volume 2: Short Papers)*, 690–696. [aclanthology.org/P13-2121](https://aclanthology.org/P13-2121/)
+- Katz, S. M. (1987). Estimation of probabilities from sparse data for the language model component of a speech recognizer. *IEEE Transactions on Acoustics, Speech, and Signal Processing*, 35(3), 400–401. [doi:10.1109/TASSP.1987.1165125](https://doi.org/10.1109/TASSP.1987.1165125)
