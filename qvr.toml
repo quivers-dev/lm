@@ -6,4 +6,5 @@ modules = [
     "lm", "lm.distribution", "lm.autoregressive", "lm.strings", "lm.ngram",
     "lm.recurrent", "lm.structured", "lm.diffusion", "lm.estimation", "lm.likelihood",
     "lm.objectives", "lm.runtime", "lm.checkpoint", "lm.adaptation", "lm.evaluation",
+    "lm.surprisal",
 ]
