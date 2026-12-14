@@ -9,14 +9,75 @@ from quivers.inference.objectives import Objective
 
 
 class _TokenMean(Objective):
+    """Objective equal to the mean negative log joint over rows."""
+
     def forward(self, model, guide, x, observations):
+        """Compute the mean negative log probability of the observations.
+
+        Parameters
+        ----------
+        model : quivers morphism
+            The observation program, providing `log_joint`.
+        guide : quivers guide
+            The variational guide, which is not used.
+        x : torch.Tensor
+            Program inputs, one row per scored position.
+        observations : dict[str, torch.Tensor]
+            Observed values keyed by site name.
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar `-mean(log_joint(x, observations))`, in nats per row.
+        """
         return -model.log_joint(x, observations).mean()
 
 
 class TokenTrainer:
-    """One persistent optimizer over the unfrozen parameters of a Checkpoint."""
+    """One persistent optimizer over the unfrozen parameters of a checkpoint.
+
+    Each step minimizes the mean negative log probability of the supervised
+    tokens through the QVR emission program in `lm/likelihood.qvr.md`.
+
+    Parameters
+    ----------
+    lm : Checkpoint
+        The checkpoint to train.
+    learning_rate : float, default 3e-5
+        Learning rate of the AdamW optimizer created when none is given.
+    optimizer : torch.optim.Optimizer or None, default None
+        Optimizer to use in place of the default.
+
+    Attributes
+    ----------
+    lm : Checkpoint
+        The checkpoint being trained.
+    optimizer : torch.optim.Optimizer
+        The optimizer shared by all steps.
+
+    Raises
+    ------
+    ValueError
+        If the model has no trainable parameters.
+    """
 
     def __init__(self, lm, *, learning_rate=3e-5, optimizer=None):
+        """Create the optimizer and load the likelihood program.
+
+        Parameters
+        ----------
+        lm : Checkpoint
+            The checkpoint to train.
+        learning_rate : float, default 3e-5
+            Learning rate of the AdamW optimizer created when none is given.
+        optimizer : torch.optim.Optimizer or None, default None
+            Optimizer to use in place of the default.
+
+        Raises
+        ------
+        ValueError
+            If the model has no trainable parameters.
+        """
         self.lm = lm
         parameters = [p for p in lm.model.parameters() if p.requires_grad]
         if not parameters:
@@ -31,7 +92,30 @@ class TokenTrainer:
         self._width = None
 
     def step(self, batch):
-        """Run one update and return pre-update NLL in nats per supervised token."""
+        """Run one update on a batch.
+
+        The model is put in training mode. The logits at the supervised positions
+        are converted to `float32` and passed, one row per position, to the
+        emission program, whose driver is rebuilt when the vocabulary width
+        changes.
+
+        Parameters
+        ----------
+        batch : Batch
+            Inputs and labels built for the checkpoint's task.
+
+        Returns
+        -------
+        float
+            Negative log likelihood before the update, in nats per supervised
+            token.
+
+        Raises
+        ------
+        ValueError
+            If the batch has no supervised token or cannot be aligned with the
+            model's logits.
+        """
         self.lm.model.train()
         logits, labels, selected = self.lm.predictions(batch)
         if not selected.any():
@@ -48,11 +132,58 @@ class TokenTrainer:
         return self._driver.step(x, {"scores": scores, "token": labels[selected]})
 
     def fit(self, batches):
+        """Run one update per batch.
+
+        Parameters
+        ----------
+        batches : Iterable[Batch]
+            Batches to train on, in order.
+
+        Returns
+        -------
+        list[float]
+            The loss of each step, in nats per supervised token.
+
+        Raises
+        ------
+        ValueError
+            If a batch has no supervised token.
+        """
         return [self.step(batch) for batch in batches]
 
 
 def mask_tokens(lm, texts, *, probability=0.15, generator=None):
-    """Select ordinary tokens independently, then mask 80%, randomize 10%, keep 10%."""
+    """Build a masked-language-modeling batch by random token corruption.
+
+    Each text is encoded with special tokens. Every non-special token is
+    selected independently with the given probability and becomes a
+    prediction target. Of the selected tokens, 80% are replaced by the mask
+    token, 10% by an ID drawn uniformly from the tokenizer's vocabulary, and
+    10% are left unchanged.
+
+    Parameters
+    ----------
+    lm : Checkpoint
+        A masked model whose tokenizer has a mask token.
+    texts : str or Iterable[str]
+        Input texts. A single string is a batch of one.
+    probability : float, default 0.15
+        Selection probability, in `(0, 1]`.
+    generator : torch.Generator or None, default None
+        CPU source of randomness.
+
+    Returns
+    -------
+    Batch
+        Corrupted inputs with labels equal to the original IDs at selected
+        positions and `IGNORE` elsewhere.
+
+    Raises
+    ------
+    ValueError
+        If the model is not masked, the tokenizer has no mask token,
+        `probability` is outside `(0, 1]`, or `texts` is empty.
+    """
     if lm.task != "masked" or lm.tokenizer.mask_token_id is None:
         raise ValueError("mask_tokens needs a masked model and a mask token")
     if not 0 < probability <= 1:
@@ -82,10 +213,36 @@ def mask_tokens(lm, texts, *, probability=0.15, generator=None):
 
 
 def span_corruption(tokens, spans, sentinels, *, eos):
-    """Construct one source/target pair from disjoint nonempty [start, end) spans.
+    """Build one source and target pair by replacing spans with sentinels.
 
-    Each omitted span starts with its sentinel in the target. The next unused
-    sentinel ends the reconstruction, and EOS terminates each sequence.
+    In the source, each span is replaced by its sentinel. The target lists
+    each sentinel followed by the tokens it replaced, then the next unused
+    sentinel to end the reconstruction. Both sequences end with `eos`.
+
+    Parameters
+    ----------
+    tokens : Iterable[int]
+        Token IDs of the original sequence.
+    spans : Iterable[tuple[int, int]]
+        Nonempty half-open `[start, end)` spans, ordered and disjoint.
+    sentinels : Iterable[int]
+        Sentinel IDs, at least one more than the number of spans.
+    eos : int
+        End-of-sequence ID.
+
+    Returns
+    -------
+    source : list[int]
+        The sequence with each span replaced by its sentinel, then `eos`.
+    target : list[int]
+        The sentinels with their spans, the closing sentinel, then `eos`.
+
+    Raises
+    ------
+    ValueError
+        If there is no span, there are too few sentinels, a used sentinel is
+        repeated or equals an input token or `eos`, or the spans are out of
+        order, overlapping, empty, or out of range.
     """
     tokens, spans, sentinels = list(tokens), list(spans), list(sentinels)
     if not spans or len(sentinels) <= len(spans):
