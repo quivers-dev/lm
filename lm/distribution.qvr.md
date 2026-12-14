@@ -29,11 +29,11 @@ $$\log(e^{a}+e^{b})=a+\log\bigl(1+e^{\,b-a}\bigr),$$
 which never exponentiates a positive number, and $-\infty$ is the identity
 of the operation. This is addition in the
 [log semiring](https://en.wikipedia.org/wiki/Log_semiring), and
-`log_add` implements it over `D.Option[Real]` from the
+{qvr:ref}`log_add` implements it over `D.Option[Real]` from the
 [standard data library](https://quivers.dev/reference/stdlib/data.qvr/).
 
-The function `event` folds `log_add` over a `D.Set[W]`, so that a repeated
-encoding is counted once. The function `conditional` returns an ordinary
+The function {qvr:ref}`event` folds {qvr:ref}`log_add` over a `D.Set[W]`, so that a repeated
+encoding is counted once. The function {qvr:ref}`conditional` returns an ordinary
 probability, not a log probability: zero for an outcome outside the event
 or with zero mass, and `D.None` when the event itself has probability
 zero, since the conditional distribution is then undefined.

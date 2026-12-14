@@ -157,7 +157,7 @@ export define perplexity(s : Score) : D.Option[Real] !{} =
 
 A sequence with no scored positions contributes zero to both totals. We
 can include it when combining batches, though its own mean is undefined,
-and `cross_entropy` returns `D.None` for it.
+and {qvr:ref}`cross_entropy` returns `D.None` for it.
 
 ```qvr
 define corpus_entropy() : D.Option[Real] !{} =
