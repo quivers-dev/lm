@@ -1,8 +1,42 @@
 # Inference from a string probability
 
-Suppose two token sequences decode to *cannot*. A model over token strings may assign different probabilities to the single token and the two-token sequence. If these are all the encodings of *cannot*, its probability under the decoder is the sum of the two token-string probabilities. The same calculation applies when the alternatives are paths in a [hidden-state model](structured.qvr.md).
+Suppose that two token sequences decode to *cannot*: a single token, and
+*can* followed by *not*. A model over token strings may assign the two
+sequences different probabilities, and neither is the probability of the
+text. If these are all the encodings of *cannot*, the probability of the
+text is their sum. The same calculation applies whenever an observable
+event is a set of model outcomes, as when the outcomes are paths through a
+[hidden-state model](structured.qvr.md) or strings of a finite lexicon.
 
-A caller provides a function from complete outcomes of type `W` to log probabilities in nats. `D.None` represents zero mass. Passing the alternatives as a set counts a repeated encoding just once. To compute the sum without exponentiating a large negative number, we subtract the larger log probability before taking the exponential.
+This module provides the three operations that need nothing from a model
+but a function $s:W\to\mathbb{R}\cup\{-\infty\}$ returning the log
+probability of a complete outcome: (i) the probability of a finite event;
+(ii) the conditional distribution given such an event; and (iii) the log
+likelihood of a corpus. It then describes the Python estimators that fit
+any differentiable scorer of this kind. Throughout, log probabilities are
+in nats and `D.None` denotes $-\infty$, that is, probability zero.
+
+## Events and conditioning
+
+Let $p(w)=\exp s(w)$. For a finite set of outcomes $E\subseteq W$,
+
+$$P(E)=\sum_{w\in E}p(w),\qquad p(w\mid E)=\frac{p(w)\,\mathbb{1}[w\in E]}{P(E)}.$$
+
+We accumulate the sum in log space. For finite $a\geq b$,
+
+$$\log(e^{a}+e^{b})=a+\log\bigl(1+e^{\,b-a}\bigr),$$
+
+which never exponentiates a positive number, and $-\infty$ is the identity
+of the operation. This is addition in the
+[log semiring](https://en.wikipedia.org/wiki/Log_semiring), and
+`log_add` implements it over `D.Option[Real]` from the
+[standard data library](https://quivers.dev/reference/stdlib/data.qvr/).
+
+The function `event` folds `log_add` over a `D.Set[W]`, so that a repeated
+encoding is counted once. The function `conditional` returns an ordinary
+probability, not a log probability: zero for an outcome outside the event
+or with zero mass, and `D.None` when the event itself has probability
+zero, since the conditional distribution is then undefined.
 
 ```qvr
 import std.data as D
@@ -43,7 +77,18 @@ export define conditional[W : Type](score : W -> D.Option[Real] !{}, ord : W * W
                 return D.Some(0.0)
 ```
 
-For independent observations we multiply their probabilities, so repeated observations contribute repeatedly to the corpus score. The empty corpus has probability one. The [worked example](examples/distribution.qvr.md) uses a finite lexicon as the sample space and conditions on a subset of its entries.
+## The likelihood of a corpus
+
+Independent observations multiply, so the log likelihood of a corpus
+$\mathcal{C}=(w_1,\ldots,w_N)$ is
+
+$$\log p(\mathcal{C})=\sum_{i=1}^{N}s(w_i).$$
+
+A corpus is a list, not a set, and a repeated observation contributes
+once per occurrence. The empty corpus has probability one, and a corpus
+containing an impossible observation has probability zero. The
+[worked example](examples/distribution.qvr.md) evaluates these operations
+over a three-string lexicon.
 
 ```qvr
 export define corpus[W : Type](score : W -> D.Option[Real] !{| rho}, words : D.List[W]) : D.Option[Real] !{| rho} =
@@ -66,44 +111,88 @@ export define corpus[W : Type](score : W -> D.Option[Real] !{| rho}, words : D.L
 
 ## Fitting a user-defined distribution
 
-In Python, a scorer implements `log_mass(word)` and returns one scalar tensor.
-A sampler implements `sample(generator=...)` and returns a complete string.
-The outcome can be text or a tuple of token IDs. A scorer can sum over hidden
-analyses internally. Its caller observes one probability for the resulting string.
+In Python, a scorer is any object with a method `log_mass(word)` that
+returns one scalar tensor, and a sampler is any object with a method
+`sample(generator=...)` that returns a complete outcome. The outcome can
+be a text or a tuple of token IDs. A scorer can sum over hidden analyses
+internally, and its caller observes one probability for the resulting
+string. The [training functions](../qvr_lm/distributions.py) fit any
+`torch.nn.Module` with these methods, each by minimizing a criterion
+through the [scalar trainer](objectives.qvr.md#fitting-a-scalar-criterion).
 
-The [training functions](../qvr_lm/distributions.py) fit any differentiable
-`torch.nn.Module` with these methods. `fit_strings` needs only the score.
-`fit_preferences` also takes a fixed reference scorer and pairs of complete
-outcomes. `fit_rewards` draws fresh strings and weights their log probabilities by
-their rewards relative to the other draws. To apply the latter two methods to
-responses to a prompt, use a distribution conditional on that prompt. A causal
-or encoder–decoder checkpoint exposes one through `checkpoint.as_distribution(context)`.
+**Maximum likelihood.** `fit_strings` minimizes the mean negative log
+probability of each batch of observed strings,
+$-\tfrac{1}{N}\sum_i\log p_\theta(w_i)$, and needs only the score.
 
-A whole-sentence exponential model assigns a log weight to a string using
-features of the entire string. It has one partition function for the sample
-space. [Rosenfeld (1997, §3)](https://www.cs.cmu.edu/~roni/papers/wsme-intro-IEEE-ASRU-9712.pdf)
+**Finite normalization.** A whole-sentence exponential model assigns a
+log weight $f_\theta(w)$ to a string from features of the entire string,
+with one partition function for the sample space
+([Rosenfeld, 1997](https://doi.org/10.1109/ASRU.1997.659010)).
+`FiniteLanguageModel(words, scorer)` computes that partition function
+exactly over a declared finite support $S$:
 
-`FiniteLanguageModel(words, scorer)` computes it exactly when the
-support is finite and can be enumerated. On a larger space, the
-[estimation module](estimation.qvr.md) works with an unnormalized log weight
-or a joint model of a string and a latent analysis.
+$$p_\theta(w)=\frac{\exp f_\theta(w)}{\sum_{w'\in S}\exp f_\theta(w')}\quad\text{for } w\in S.$$
 
-A teacher that can produce strings can train a student with
-`distill_strings`. The student needs to score the observations in the
-teacher's sample space. If two models tokenize text differently, the caller
-must specify whether each outcome is a decoded text or an encoding.
-For a sampler whose probabilities are unavailable, `estimate_event` counts
-how many of a specified number of draws satisfy a predicate.
-`fit_rankings` takes complete best-to-worst orderings and fits their
-Plackett–Luce likelihood using the policy's log probability ratio to a
-reference. A two-item ranking recovers the paired DPO objective.
-[Rafailov et al. (2023, Appendix A.3)](https://arxiv.org/abs/2305.18290)
+On a larger space, the [estimation module](estimation.qvr.md) works with
+the unnormalized weight or with a joint model of a string and a latent
+analysis.
 
-For a corpus containing several sources, `fit_conditionals` takes batches
-of `ConditionalExample(context, word)` and a function `given(module, context)`
-returning a scorer that shares the module's parameters. The corresponding
-`fit_conditional_preferences` takes `ConditionalPreference(context, chosen,
-rejected)`. It scores both responses under the same source and computes
-the ratio to a fixed reference at that source. An encoder–decoder model
-can thus fit a preference about two translations without assigning a
-probability to the source sentence.
+**Preferences.** `fit_preferences` takes a fixed reference scorer and
+pairs of a chosen and a rejected outcome, and applies the
+[direct preference loss](objectives.qvr.md#two-responses-to-the-same-prompt)
+to the four log probabilities. `fit_rankings` takes complete
+best-to-worst orderings $w_1\succ\cdots\succ w_K$ and fits their
+[Plackett–Luce](https://en.wikipedia.org/wiki/Discrete_choice#exploded-logit)
+likelihood ([Plackett, 1975](https://doi.org/10.2307/2346567)) with the scaled log ratio
+$r_i=\beta\,(\log p_\theta(w_i)-\log p_{\mathrm{ref}}(w_i))$ as the worth
+of each item:
+
+$$\mathcal{L}=-\sum_{i=1}^{K-1}\Bigl(r_i-\log\sum_{j=i}^{K}e^{r_j}\Bigr).$$
+
+A two-item ranking recovers the paired objective of
+[Rafailov et al. (2023)](https://doi.org/10.48550/arXiv.2305.18290).
+
+**Rewards.** `fit_rewards` draws $K\geq 2$ fresh strings from the model at
+each update, scores them with a caller-supplied reward $R$, and minimizes
+$-\tfrac{1}{K}\sum_i A_i\log p_\theta(w_i)$, where the advantage
+
+$$A_i=R(w_i)-\frac{1}{K-1}\sum_{j\neq i}R(w_j)$$
+
+subtracts the mean reward of the other draws. Since that baseline does not
+depend on $w_i$, the gradient remains an unbiased estimate of the gradient
+of the expected reward ([Williams, 1992](https://doi.org/10.1007/BF00992696)).
+
+**Conditional distributions.** To apply these estimators to responses to
+a prompt, use a distribution conditional on that prompt. A causal or
+encoder–decoder [checkpoint](checkpoint.qvr.md) exposes one through
+`checkpoint.as_distribution(context)`. For a corpus with several sources,
+`fit_conditionals` takes batches of `ConditionalExample(context, word)`
+and a function `given(module, context)` that returns a scorer sharing the
+module's parameters, and `fit_conditional_preferences` takes
+`ConditionalPreference(context, chosen, rejected)`. Both responses are
+scored under the same source, so an encoder–decoder model can fit a
+preference between two translations without assigning a probability to
+the source sentence.
+
+**Sampling-only models.** A teacher that can produce strings can train a
+student with `distill_strings`, which fits the student by maximum
+likelihood to fresh draws from the teacher. The student must be able to
+score outcomes in the teacher's sample space, and if the two models
+tokenize text differently, the caller must decide whether an outcome is a
+decoded text or an encoding. For a sampler whose probabilities are
+unavailable, `estimate_event` returns the number of draws, out of a
+specified number, that satisfy a predicate.
+
+These operations take the string probability as given. The
+[autoregressive module](autoregressive.qvr.md) constructs one from a
+next-symbol distribution, the [string models](strings.qvr.md) and
+[structured models](structured.qvr.md) construct one by marginalizing a
+latent variable, and the [runtime module](runtime.qvr.md) lets a QVR
+program call a scorer that is implemented in Python.
+
+## References
+
+- Plackett, R. L. (1975). The analysis of permutations. *Applied Statistics*, 24(2), 193–202. [doi:10.2307/2346567](https://doi.org/10.2307/2346567)
+- Rafailov, R., Sharma, A., Mitchell, E., Ermon, S., Manning, C. D., & Finn, C. (2023). Direct preference optimization: Your language model is secretly a reward model. In *Advances in Neural Information Processing Systems 36*. [doi:10.48550/arXiv.2305.18290](https://doi.org/10.48550/arXiv.2305.18290)
+- Rosenfeld, R. (1997). A whole sentence maximum entropy language model. In *1997 IEEE Workshop on Automatic Speech Recognition and Understanding Proceedings*, 230–237. [doi:10.1109/ASRU.1997.659010](https://doi.org/10.1109/ASRU.1997.659010)
+- Williams, R. J. (1992). Simple statistical gradient-following algorithms for connectionist reinforcement learning. *Machine Learning*, 8(3–4), 229–256. [doi:10.1007/BF00992696](https://doi.org/10.1007/BF00992696)

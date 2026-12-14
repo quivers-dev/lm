@@ -1,89 +1,117 @@
 # Language models in QVR
 
-A language model over an alphabet $\Sigma$ is a probability distribution on
-the finite strings $\Sigma^*$, including the empty string. Thus if $p(w)$
-is the probability the model assigns to $w$, we require
-$\sum_{w\in\Sigma^*} p(w)=1$. Two models might agree on that distribution
-while making different choices about how to generate a string.
+A *language model* over an alphabet $\Sigma$ is a probability distribution
+on the finite strings $\Sigma^*$, the empty string $\varepsilon$ included.
+Writing $p(w)$ for the probability of $w$, we thus require
 
-In [a length model](lm/strings.qvr.md), we first draw a length and a latent
-class, then draw the symbols at that length from the distribution associated
-with the class. In [an n-gram model](lm/ngram.qvr.md), we draw one symbol at
-a time, conditioning each draw on a bounded history. An autoregressive
-model of this kind defines a distribution on finite strings when it stops
-with probability one. The probability of *the child slept* thus includes
-the probability of stopping after *slept*. A [recurrent model](lm/recurrent.qvr.md)
-can condition the next draw on a learned representation of the entire prefix.
+$$p(w)\geq 0\quad\text{and}\quad\sum_{w\in\Sigma^*}p(w)=1.$$
 
-The [checkpoint interface](lm/checkpoint.qvr.md) distinguishes three
-queries. A causal checkpoint scores a continuation given its left context.
-An encoder–decoder checkpoint scores an output given a source string,
-defining a conditional distribution for each source at which the decoder
-terminates with probability one.
-A masked-token predictor scores a replacement given the visible context on
-both sides of a gap. Masked-token training leaves the distribution of string lengths unspecified
-and places no requirement that the conditionals at a given length agree
-with a single joint distribution. The package makes them available for cloze
-experiments and masked-token training through a separate score.
+Two models can agree on this distribution while disagreeing about how a
+string is generated, and the generative story determines which questions
+are cheap to answer. A model that draws one symbol at a time can score the
+next word after *the child*. A model that derives *they can fish* from a
+tree can report how much of the string's probability each bracketing
+contributes. And a model that predicts a masked word from both of its
+sides does not, without further assumptions, assign a probability to a
+string at all.
 
-## Which distinctions change what we compute?
+This package provides (i) the model families, each with the exact
+computation of its string probability; (ii) the estimators that fit them,
+or a pretrained checkpoint, to observations, preferences, and rewards; and
+(iii) the quantities by which fitted models are compared. This module
+states the definitions the others share and defines the corpus-level
+score. We first distinguish the ways a model can be normalized, then
+survey the families, the training signals, and the token score.
 
-If two derivations yield the same sentence, both contribute to its
-probability. A [hidden Markov model](lm/structured.qvr.md) sums over state
-paths using the forward algorithm. A probabilistic context-free grammar
-uses the inside algorithm to sum over trees. These models can be compared
-on observable sentences even when their latent analyses have different
-types. The [worked examples](lm/examples/structured.qvr.md) include a
-string with two distinct bracketings.
+## Normalization and the chain rule
 
-Other models assign a weight directly to the complete string. Given a
-finite lexicon, a [whole-string scorer](lm/distribution.qvr.md) can
-normalize by summing these weights. If only a sample or an unnormalized
-joint score is available, the [estimation module](lm/estimation.qvr.md)
-describes which additional observations or proposals are needed for
-training. In [mask diffusion](lm/diffusion.qvr.md), for instance, the
-unobserved choices include the steps at which words first become visible.
-Sampling a reveal history is cheaper than summing all the histories of a
-long string.
+Most of the models here are *autoregressive*: they define a next-symbol
+distribution $p(\cdot\mid w_{<t})$ over $\Sigma\cup\{\mathrm{EOS}\}$ after
+every prefix, where $\mathrm{EOS}$ is the decision to stop. By the
+[chain rule](https://en.wikipedia.org/wiki/Chain_rule_(probability)), a
+string $w=w_1\cdots w_n$ then has probability
+
+$$p(w)=p(\mathrm{EOS}\mid w)\prod_{t=1}^{n}p(w_t\mid w_{<t}).$$
+
+Local normalization does not by itself guarantee a language model. The
+mass $\sum_{w\in\Sigma^*}p(w)$ is the probability that generation
+eventually stops, and it can fall below one when the stop probability
+decays quickly enough along some continuation. A model is *tight* when
+this mass is exactly one ([Booth and Thompson, 1973](https://doi.org/10.1109/T-C.1973.223746);
+[Du et al., 2023](https://doi.org/10.18653/v1/2023.acl-long.543)). Each family in this package states the
+condition under which it is tight: a positive smoothing constant for the
+[n-gram models](lm/ngram.qvr.md), bounded logits for the
+[recurrent model](lm/recurrent.qvr.md), a branching bound for the
+[probabilistic grammar](lm/structured.qvr.md), and a finite maximum length
+for [mask diffusion](lm/diffusion.qvr.md).
+
+The chain rule also separates two events that are easy to conflate. The
+*prefix probability* of $w$ is the probability of every string that begins
+with $w$, that is, the product above without its stop factor. The *string
+probability* includes it. The [autoregressive
+module](lm/autoregressive.qvr.md) computes both from a single scoring
+function, and the [surprisal module](lm/surprisal.qvr.md) reports the
+factors one at a time.
+
+## The model families
+
+The families differ in what is latent. In a [latent-class string
+model](lm/strings.qvr.md), one class is drawn for the whole string and
+the symbols are conditionally independent given it. In an
+[n-gram model](lm/ngram.qvr.md) nothing is latent, and each symbol depends
+on a bounded history. A [recurrent model](lm/recurrent.qvr.md) replaces
+the bounded history with a learned state. A
+[hidden Markov model or probabilistic context-free
+grammar](lm/structured.qvr.md) sums over state paths or parse trees, and
+[mask diffusion](lm/diffusion.qvr.md) sums over the orders in which
+positions are revealed. A whole-string scorer assigns an unnormalized
+weight to each string and is normalized either
+[exactly over a finite support](lm/distribution.qvr.md) or
+[by estimation](lm/estimation.qvr.md).
+
+The [checkpoint interface](lm/checkpoint.qvr.md) exposes pretrained
+networks under three queries. A causal checkpoint scores a continuation
+given its left context. An encoder–decoder checkpoint scores an output
+given a source, and so defines one conditional language model per source.
+A masked-token predictor scores a replacement given the context on both
+sides of a gap. Masked-token training leaves the distribution of string
+lengths unspecified and does not require the conditionals at a given
+length to agree with a single joint distribution
+([Torroba Hennigen and Kim, 2023](https://doi.org/10.18653/v1/2023.acl-short.99)), so the package keeps
+these scores separate from string probabilities.
 
 To add a model in QVR, pass its complete-string scoring function to
-`lm.distribution.event` or its next-symbol function to
-[`lm.autoregressive.log_mass`](lm/autoregressive.qvr.md). In Python,
-`fit_strings` and `fit_preferences` accept a module whose `log_mass`
-returns a differentiable scalar. A model that can also sample can receive
-rewards on its own strings. A [runtime factory](lm/runtime.qvr.md) makes
-the same model available to QVR consumers, as in the [lexicon
-experiment](lm/examples/runtime.qvr.md). The [research references](REFERENCES.md)
-identify the constructions and training objectives used in these modules.
+[`lm.distribution.event`](lm/distribution.qvr.md) or its next-symbol
+function to [`lm.autoregressive.log_mass`](lm/autoregressive.qvr.md). In
+Python, `fit_strings` and `fit_preferences` accept any module whose
+`log_mass` returns a differentiable scalar, and a
+[runtime factory](lm/runtime.qvr.md) makes that module available to QVR
+programs, as in the [lexicon experiment](lm/examples/runtime.qvr.md).
 
-## Training and using a model
+## Training signals
 
-To estimate a model from a corpus, we can [count strings and their
-histories](lm/examples/counts.qvr.md), fit the recurrent model, or
-initialize a checkpoint from its architecture and tokenizer. The
-[pretraining examples](lm/examples/pretraining.qvr.md) specify which
-positions enter the loss for a raw sentence, an instruction and response,
-or a pair of strings. The [categorical observation](lm/likelihood.qvr.md)
-scores those selected positions under a common Quivers program.
-
-The [corpus example](lm/examples/corpus.qvr.md) assigns documents to splits,
-trains a tokenizer, and resumes fitting a causal model after a completed
-batch. Use [held-out likelihood or a benchmark](lm/evaluation.qvr.md) to
-compare models trained on those data. The [n-gram module](lm/ngram.qvr.md)
-also describes the Python estimator and its ARPA interface.
-
-When weights are already available, the [checkpoint example](lm/examples/query.qvr.md)
-loads them through a runtime provider and the [adaptation module](lm/adaptation.qvr.md)
-measures a prediction before and after an update. The [feedback examples](lm/examples/feedback.qvr.md)
-fit a policy with a [preference objective](lm/objectives.qvr.md), update it from
-rewards on its own samples, and fit a student to predictions from a teacher.
+The observations determine the estimator. From a corpus, we can
+[count histories](lm/examples/counts.qvr.md), fit the recurrent model, or
+train a checkpoint by [next-token, masked-token, or span
+reconstruction](lm/examples/pretraining.qvr.md), with the
+[categorical observation](lm/likelihood.qvr.md) scoring the selected
+positions. The [corpus example](lm/examples/corpus.qvr.md) carries this
+through from sharded documents to a resumable fit. From
+[preference pairs, binary judgments, sampled rewards, or a teacher's
+predictions](lm/examples/feedback.qvr.md), the
+[objectives module](lm/objectives.qvr.md) defines the corresponding
+losses. And an existing checkpoint can be
+[updated in place](lm/adaptation.qvr.md) and
+[queried before and after](lm/examples/query.qvr.md).
 
 ## Aggregating token scores
 
-Suppose that we want to compare *slept* after *the child* with *fell asleep*
-in the same context. Each continuation may occupy several token positions.
-To recover its log probability, we sum the log probabilities assigned to
-those tokens, conditioning each prediction on the preceding tokens.
+Suppose that we want to compare *slept* with *fell asleep* after *the
+child*. Each continuation may occupy several token positions, and by the
+chain rule its log probability is the sum of the log probabilities of
+those tokens, each conditioned on the tokens before it. A `Score` thus
+carries a summed log probability in nats and the number of tokens that
+entered the sum, and two scores combine by adding both fields.
 
 ```qvr
 import std.data as D
@@ -97,10 +125,19 @@ export define observation(log_probability : Real) : Score !{} =
     return {log_probability = log_probability, tokens = 1}
 ```
 
-For a corpus with sentences of different lengths, summing both fields before
-dividing gives each scored token equal weight. The exponential of the mean
-negative log probability in nats is the token perplexity. This comparison
-requires a common tokenization and the same convention for sentence boundaries.
+For a corpus $\mathcal{C}$ whose scored tokens number
+$N=\sum_{w\in\mathcal{C}}N_w$, the
+[*cross entropy*](https://en.wikipedia.org/wiki/Cross-entropy) of the
+model is the mean negative log probability per token, and the
+[*perplexity*](https://en.wikipedia.org/wiki/Perplexity) is its
+exponential:
+
+$$H(\mathcal{C})=-\frac{1}{N}\sum_{w\in\mathcal{C}}\log p(w),\qquad \mathrm{PPL}(\mathcal{C})=\exp H(\mathcal{C}).$$
+
+With the natural logarithm, $H$ is in nats per token, and $H/\log 2$ is in
+bits. Summing both fields before dividing gives each scored token equal
+weight. Averaging per-sentence means instead would weight a token of a
+short sentence more heavily than a token of a long one.
 
 ```qvr
 export define cross_entropy(s : Score) : D.Option[Real] !{} =
@@ -118,9 +155,9 @@ export define perplexity(s : Score) : D.Option[Real] !{} =
             return D.None
 ```
 
-A sequence with no scored positions contributes zero to both totals.
-We can include it when combining batches, though its own mean loss is
-undefined.
+A sequence with no scored positions contributes zero to both totals. We
+can include it when combining batches, though its own mean is undefined,
+and `cross_entropy` returns `D.None` for it.
 
 ```qvr
 define corpus_entropy() : D.Option[Real] !{} =
@@ -141,3 +178,26 @@ expect corpus_entropy() == D.Some(2.0)
 expect empty_entropy() == D.None
 expect certain_perplexity() == D.Some(1.0)
 ```
+
+A potential worry about these quantities is that they depend on the
+tokenization as much as on the model. While two models with a common
+tokenizer and the same convention for sentence boundaries can be compared
+directly, a model with a finer vocabulary spreads the same string over
+more tokens and so reports a lower per-token cross entropy for the same
+string probability. If a corpus of $C$ characters is scored as $N$ tokens,
+the cross entropy in bits per character is $N\,H/(C\log 2)$, a unit that
+any two tokenizations of the same text share. The
+[evaluation module](lm/evaluation.qvr.md) accordingly refuses to form a
+per-token ratio when two scores count different numbers of tokens.
+
+The [evaluation module](lm/evaluation.qvr.md) builds held-out comparisons
+and benchmark reports on these scores, the
+[surprisal module](lm/surprisal.qvr.md) decomposes them by position, and
+the [collected references](REFERENCES.md) list the sources for every
+module.
+
+## References
+
+- Booth, T. L., & Thompson, R. A. (1973). Applying probability measures to abstract languages. *IEEE Transactions on Computers*, C-22(5), 442–450. [doi:10.1109/T-C.1973.223746](https://doi.org/10.1109/T-C.1973.223746)
+- Du, L., Torroba Hennigen, L., Pimentel, T., Meister, C., Eisner, J., & Cotterell, R. (2023). A measure-theoretic characterization of tight language models. In *Proceedings of the 61st Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers)*, 9744–9770. [doi:10.18653/v1/2023.acl-long.543](https://doi.org/10.18653/v1/2023.acl-long.543)
+- Torroba Hennigen, L., & Kim, Y. (2023). Deriving language models from masked language models. In *Proceedings of the 61st Annual Meeting of the Association for Computational Linguistics (Volume 2: Short Papers)*, 1149–1159. [doi:10.18653/v1/2023.acl-short.99](https://doi.org/10.18653/v1/2023.acl-short.99)
