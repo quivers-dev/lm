@@ -1,11 +1,22 @@
 # What changes when two hidden analyses have the same yield?
 
+A string's probability under a [hidden Markov model or a probabilistic
+grammar](../structured.qvr.md) is a sum over the analyses that yield it.
+When a string has one analysis, the forward and inside recursions reduce
+to a product, and an error in how they combine alternatives would go
+unnoticed. This example uses strings with exactly two analyses, whose
+probabilities can be written out by hand, first for a chain and then for
+a grammar.
+
 ## Two paths through a chain
 
-Consider two states that emit the same token, *a*. The chain stops before
-entering either state with probability $1/5$. Each state has starting
-weight $2/5$, but state 0 stops after an emission with probability $1/4$,
-and state 1 with probability $3/4$. Every move switches states.
+Consider two states that emit the same token, *a*. The chain stops
+before entering either state with probability $\eta=1/5$. Each state has
+initial weight $\iota=2/5$, but state 0 stops after an emission with
+probability $\sigma_0=1/4$ and state 1 with probability $\sigma_1=3/4$.
+Every move switches states. For a single *a*,
+
+$$p(a)=\iota_0\sigma_0+\iota_1\sigma_1=\tfrac{2}{5}\cdot\tfrac{1}{4}+\tfrac{2}{5}\cdot\tfrac{3}{4}=\tfrac{2}{5}.$$
 
 ```qvr
 import std.data as D
@@ -45,9 +56,12 @@ test "the empty path and the two one-token paths have distinct stopping events" 
 ```
 
 For *aa*, the path from state 0 to state 1 contributes
-$(2/5)(3/4)(3/4)=9/40$. Going the other way contributes only
-$(2/5)(1/4)(1/4)=1/40$. Keeping both analyses gives probability $1/4$
-to observing *aa* and then stopping.
+$\tfrac{2}{5}\cdot\tfrac{3}{4}\cdot\tfrac{3}{4}=\tfrac{9}{40}$, and the
+path in the other direction contributes only
+$\tfrac{2}{5}\cdot\tfrac{1}{4}\cdot\tfrac{1}{4}=\tfrac{1}{40}$. The
+[forward sum](../structured.qvr.md#stopping-a-hidden-markov-model) keeps
+both, giving $1/4$. A procedure that kept only the more probable path
+would report $9/40$.
 
 ```qvr
 test "the forward sum includes the less probable path" =
@@ -57,12 +71,17 @@ test "the forward sum includes the less probable path" =
 
 ## Two trees from a recursive rule
 
-Let $A$ branch to $A\ A$ with probability $1/4$ and emit *a* otherwise.
+Let $A\to A\,A$ have probability $1/4$ and $A\to a$ probability $3/4$.
 The start symbol derives the empty string with probability $1/5$ and
-chooses $A$ with probability $4/5$. There is one way to group two tokens.
-Three tokens admit both $((a\ a)\ a)$ and $(a\ (a\ a))$. Each tree uses
-two binary and three lexical rules, giving it probability
-$(4/5)(1/4)^2(3/4)^3=27/1280$.
+chooses $A$ with probability $4/5$. Two tokens can be grouped in one
+way. Three tokens admit both $((a\,a)\,a)$ and $(a\,(a\,a))$, and each
+tree uses two binary and three lexical rules:
+
+$$p(\text{one tree})=\tfrac{4}{5}\bigl(\tfrac{1}{4}\bigr)^{2}\bigl(\tfrac{3}{4}\bigr)^{3}=\tfrac{27}{1280},\qquad p(aaa)=2\cdot\tfrac{27}{1280}=\tfrac{27}{640}.$$
+
+The [inside recursion](../structured.qvr.md#summing-over-parse-trees)
+finds the two trees as the two split points of the widest span. The
+branching probability here is below one half, so this grammar is tight.
 
 ```qvr
 define tree_mass(word : D.List[Int]) : Real !{} =
@@ -82,9 +101,9 @@ test "both bracketings contribute to the three-token string" =
     expect tree_mass(D.Cons(0, D.Cons(0, D.Cons(0, D.Nil)))) == 27/640 exactly
 ```
 
-Changing the two children to distinct categories also distinguishes their
-order. If only the left child emits *a* and only the right child emits *b*,
-the root assigns its entire probability to *ab*.
+Giving the two children distinct categories also distinguishes their
+order. If only the left child emits *a* and only the right child emits
+*b*, the root assigns its entire probability to *ab* and none to *ba*.
 
 ```qvr
 define ordered(word : D.List[Int]) : Real !{} =
@@ -100,3 +119,7 @@ test "the left and right children generate disjoint portions of the yield" =
     expect ordered(D.Cons(1, D.Cons(0, D.Nil))) == 0.0 exactly
     expect ordered(D.Cons(0, D.Nil)) == 0.0 exactly
 ```
+
+The same construction underlies the
+[Python checks](../../checks/test_structured.py), which compare the
+trainable models' posteriors and gradients with explicit enumeration.

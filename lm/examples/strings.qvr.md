@@ -1,12 +1,30 @@
 # What does a shared class predict about a two-token string?
 
+A [latent-class string model](../strings.qvr.md) draws one class for a
+whole string. The consequence is easiest to see by comparison with a
+model that draws a class at each position: the two agree on the
+distribution of every single token and disagree about pairs. This
+example works out that difference, then the conditions a parameter
+setting must meet, a string that two classes can both generate, and the
+replay of a fixed sequence of uniform draws.
+
+## One class for every token
+
 Let class 0 emit only *a* and class 1 only *b*, with three times as much
-weight on class 1 as on class 0. Given length two, either position has
-probability $1/4$ of being *a*, though the probability of *aa* is also
-$1/4$. Choosing a new class at the second position would instead give
-that string probability $1/16$ conditional on its length. The
-[string distribution](../strings.qvr.md) sums over class assignments
-after scoring the entire string under each class.
+weight on class 1 as on class 0, so that $\pi=(1/4,3/4)$, and let the
+stopping probability be $s=1/2$. Given length two, either position is
+*a* with probability $1/4$. Under the shared class the two positions are
+perfectly dependent, so
+
+$$p(aa\mid L=2)=\tfrac{1}{4},\qquad p(aa)=s(1-s)^2\cdot\tfrac{1}{4}=\tfrac{1}{32},\qquad p(ab)=0.$$
+
+Drawing a fresh class at the second position would instead give
+$p(aa\mid L=2)=1/16$ and a positive probability to *ab*. A token outside
+the vocabulary has probability zero under every class.
+
+Summing the string probabilities over $\Sigma^n$ at each length recovers
+the length distribution $s(1-s)^n$, here $1/2,1/4,1/8,\ldots$, and
+$s=1$ puts all the mass on the empty string.
 
 ```qvr
 import std.data as D
@@ -71,9 +89,11 @@ test "certain stopping puts all mass on the empty string" =
 
 ## Which parameters define a distribution?
 
-We can assign zero weight to a class and zero probability to tokens within
-a class. But the weights must admit a common normalization, and all emission
-rows must define distributions on the same nonempty vocabulary.
+A class may have weight zero, and a token may have probability zero
+within a class. But the weights must be nonnegative with a positive
+total, the stopping probability must lie in $(0,1]$, and all emission
+rows must be distributions over the same nonempty vocabulary. Each
+violation below makes {qvr:ref}`S.make` return `D.None`.
 
 ```qvr
 define valid(stop : Real, w : D.List[Real], r : D.List[D.List[Real]]) : Bool !{} =
@@ -100,10 +120,15 @@ test "mixture weights and emission rows agree" =
 
 ## A string on which two classes agree
 
-If class 0 assigns *a* probability $4/5$ and class 1 assigns it $2/5$, both
-classes can produce *ab*. Its probability includes contributions from each
-class, yielding $(1/8)((1/4)(4/25)+(3/4)(6/25))=11/400$ at stopping
-probability $1/2$.
+If class 0 assigns *a* probability $4/5$ and class 1 assigns it $2/5$,
+both classes can produce *ab*, and its probability sums the two
+contributions:
+
+$$p(ab)=\tfrac{1}{8}\Bigl(\tfrac{1}{4}\cdot\tfrac{4}{5}\cdot\tfrac{1}{5}+\tfrac{3}{4}\cdot\tfrac{2}{5}\cdot\tfrac{3}{5}\Bigr)=\tfrac{1}{8}\cdot\tfrac{22}{100}=\tfrac{11}{400}.$$
+
+For a string long enough that a class product underflows, the same sum
+computed in log space remains finite, and a string of probability zero
+has no log probability.
 
 ```qvr
 define log_value(r : D.List[D.List[Real]], w : D.List[Real], tokens : D.List[Int]) : D.Option[Real] !{} =
@@ -143,10 +168,11 @@ test "class log probabilities combine even when a product underflows" [numbers=f
 
 ## Replaying uniforms
 
-With a stopping probability of $1/2$, draws of $3/4$ and $1/2$ continue the
-string and a draw of zero ends it at length two. A class draw of $1/4$
-lands at the left endpoint of the interval for class 1. Both subsequent
-draws must thus select *b*.
+[Sampling](../strings.qvr.md#drawing-a-string) reads uniform draws at
+addressed positions. With $s=1/2$, draws of $3/4$ and $1/2$ continue the
+string, and a draw of zero ends it at length two. A class draw of $1/4$
+lies at the left endpoint of the interval $[1/4,1)$ of class 1. Both
+token draws must then select *b*, the only token that class emits.
 
 ```qvr
 define fixed(i : Int) : Real !{} =
@@ -179,7 +205,8 @@ test "stopping, choosing a class, and choosing tokens use distinct draws" =
 ```
 
 To draw a string of unknown length with the same two classes, we can
-interpret {qvr:ref}`S.source` with the core provider's random handler.
+interpret {qvr:ref}`S.source` with the core provider's
+[random handler](https://quivers.dev/reference/qvr/effects-and-handlers/).
 
 ```qvr
 handler generate for Random : D.Option[D.List[Int]] -> D.Option[D.List[Int]] [coverage=total, implementation=foreign]
@@ -197,7 +224,7 @@ export define generate_word(stop : Real) : D.Option[D.List[Int]] !{} =
 
 Save the following configuration as `runtime.json` and run the command
 from the package directory. With seed zero on CPU under the checked
-runtime, the result contains three tokens with ID 1, giving the string *bbb*.
+runtime, the result contains three tokens with ID 1, the string *bbb*.
 
 ```json
 {"providers":[{"name":"core","options":{"handlers":{"generate":{"kind":"draw"}}}}]}
@@ -206,3 +233,6 @@ runtime, the result contains three tokens with ID 1, giving the string *bbb*.
 ```sh
 qvr run lm/examples/strings.qvr.md generate_word 0.35 --runtime runtime.json --seed 0
 ```
+
+The [structured examples](structured.qvr.md) repeat the exercise for
+models whose latent variable is a path or a tree.
