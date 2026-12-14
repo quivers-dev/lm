@@ -103,7 +103,7 @@ When the analyses can be listed, `marginal_log_mass` sums them exactly.
 
 A whole-string model assigns a log weight $f_\theta(w)$ with an unknown
 normalizer $Z_\theta=\sum_w\exp f_\theta(w)$.
-[Noise-contrastive estimation](https://en.wikipedia.org/wiki/Noise-contrastive_estimation)
+Noise-contrastive estimation
 replaces the sum with a classification problem
 ([Gutmann and Hyvärinen, 2010](https://proceedings.mlr.press/v9/gutmann10a.html)): we treat the log
 normalizer as a free parameter $c$ and train a classifier to tell

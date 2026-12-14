@@ -1,7 +1,12 @@
 # Language models in QVR
 
-A language model assigns a probability to each finite string over an
-alphabet, with total mass one across strings of all lengths. One way to
+A language model assigns a probability $p(w)$ to each finite string $w$
+over an alphabet $\Sigma$, with total mass one across strings of all
+lengths,
+
+$$\sum_{w\in\Sigma^{*}}p(w)=1.$$
+
+One way to
 construct such a distribution is to [draw the length and a latent class
 for the whole string](lm/strings.qvr.md), then draw that many symbols from
 the class-specific distribution. Another is to draw each symbol
@@ -29,6 +34,7 @@ computations as function arguments. A Python module can expose a model to
 | A log probability for each complete string | Score a corpus, sum the probabilities of alternative encodings, or condition on a finite event. With differentiable scores, fit observations or pairwise and ranked preferences through Quivers. [String distributions](lm/distribution.qvr.md) |
 | A sampler | Estimate event probabilities or use sampled strings to teach a student. With a differentiable string score as well, update the model from rewards on its own samples. [Sample a user-defined model](lm/runtime.qvr.md) |
 | A next-symbol distribution with a stop decision | Score prefixes and terminated strings, or draw a continuation. Existing causal and encoder–decoder checkpoints can expose this interface for each fixed input. [Autoregression](lm/autoregressive.qvr.md) |
+| The same next-symbol distribution, read one position at a time | Report the surprisal of each symbol and the entropy of the distribution it was drawn from, add subword surprisals into word surprisals, and move the probability of a word boundary to the word it ends. [Surprisal and entropy](lm/surprisal.qvr.md) |
 | A joint probability for a string and a latent analysis | Sum over an enumerable set of analyses. For a larger latent space, use a proposal with known probabilities and support covering the posterior to fit a marginal-likelihood bound. [Latent-variable estimation](lm/estimation.qvr.md) |
 | A whole-string log weight and a noise distribution that can be sampled and scored | Fit the log weights and estimate the global log normalizer by noise-contrastive estimation. [Estimating a global normalizer](lm/estimation.qvr.md#estimating-a-global-normalizer) |
 | A network that predicts clean tokens from a noisy sequence | Pair it with a length law and a reverse masking process, train by denoising, and draw complete strings. For short strings, sum over reveal histories to get exact probabilities. [Mask diffusion](lm/diffusion.qvr.md) |
@@ -46,6 +52,9 @@ The [corpus example](lm/examples/corpus.qvr.md) trains a tokenizer on the
 training split, resumes a causal fit from its saved batch position, and
 writes held-out scores. The [evaluation module](lm/evaluation.qvr.md)
 covers corpus likelihood and named tasks from the LM Evaluation Harness.
+The [surprisal example](lm/examples/surprisal.qvr.md) compares the
+word-by-word surprisal of an agreeing and a non-agreeing verb under a
+short and a long history.
 
 ## Add to a QVR project
 
@@ -53,7 +62,8 @@ With the Quivers `layers` extra installed, run `qvr add lm` from a
 project containing `qvr.toml`. This records the dependency in the
 manifest and pins the registry version and source commit in `qvr.lock`.
 To work against a local checkout, use `qvr add lm --path /path/to/lm`.
-[Quivers package guide](https://quivers.dev/reference/qvr/packages/)
+The [Quivers package guide](https://quivers.dev/reference/qvr/packages/)
+describes manifests and lockfiles.
 
 The QVR package depends on the standard library. Import the modules for
 the model or objective you need, for instance `import lm.strings as S` for
@@ -99,9 +109,10 @@ qvr build --offline
 ```
 
 Save the following selection as `runtime.json`. The revision identifies
-both the weights and the tokenizer used for the TinyStories example.
-For a checkpoint already on disk, set `source` to the directory and
-`local_files_only` to `true`. [TinyStories-1M checkpoint](https://huggingface.co/roneneldan/TinyStories-1M/tree/77f1b168e219585646439073245fe87e56b3023e)
+both the weights and the tokenizer of the
+[TinyStories-1M checkpoint](https://huggingface.co/roneneldan/TinyStories-1M/tree/77f1b168e219585646439073245fe87e56b3023e)
+used in the example. For a checkpoint already on disk, set `source` to
+the directory and `local_files_only` to `true`.
 
 ```json
 {
@@ -148,7 +159,11 @@ a complete token string, including termination. `lm.log_probability(prompt,
 completion)` scores just the continuation under the specified prompt.
 Token strings and decoded text can define different sample spaces. If
 several token sequences decode to the same text, its probability is the
-sum over those sequences.
+sum over those sequences. To score a text one word at a time,
+`text_surprisals(lm, text)` returns the surprisal of each
+whitespace-delimited word and of stopping, in nats. Given the set of
+tokens that begin a word, it also applies the
+[boundary correction](lm/surprisal.qvr.md#word-boundaries-that-the-next-symbol-reveals).
 
 The trainer specializes the [categorical observation](lm/likelihood.qvr.md)
 to the vocabulary size and uses Quivers' stochastic variational inference
@@ -166,7 +181,8 @@ uses `LoraConfig` from `peft`. Training then updates the adapter.
 `adapted.save(directory)` writes its weights and tokenizer. To reopen it,
 load the same base revision and call `base.load_adapter(directory)`.
 The QVR provider also accepts an `adapter` directory alongside `source`.
-[PEFT guide](https://huggingface.co/docs/peft/en/quicktour)
+The [PEFT guide](https://huggingface.co/docs/peft/en/quicktour) lists the
+available adapter configurations.
 
 ## Which objective fits the data?
 
@@ -185,6 +201,7 @@ continuation the policy samples.
 | Paired preferences or binary acceptability labels | Bradley–Terry reward fitting, DPO, IPO, hinge preference loss, or KTO | [Preference judgments](lm/examples/feedback.qvr.md) |
 | Sampled responses and human, model, or task rewards | REINFORCE, leave-one-out baselines, GRPO, or actor–critic PPO with generalized advantage estimation | [Sampling and updating a policy](lm/examples/feedback.qvr.md#sampling-responses-during-training) |
 | Teacher predictions or generated examples | Temperature-scaled token distillation or supervised fitting to the teacher's text | [Learning from a teacher](lm/examples/feedback.qvr.md#learning-from-a-teacher) |
+| A text whose words are to be compared with reading times or other word-level measures | Compute per-word surprisal and contextual entropy from next-token distributions | [Agreement across an intervening phrase](lm/examples/surprisal.qvr.md) |
 | A differentiable criterion defined by the caller | Pass a scalar tensor and its trainable parameters through Quivers' gradient trainer | [Custom objectives](lm/objectives.qvr.md#fitting-a-scalar-criterion) |
 
 The token-level rollout routines in the feedback example sample decoder-only
@@ -200,7 +217,8 @@ and lengths before fitting a corpus.
 The structured-model tests also compare posterior counts and gradients with
 explicit enumeration. A lexical expectation–maximization step holds the
 transition or branching parameters fixed and updates the emission model
-from those counts. [Inference and estimation with hidden structure](lm/structured.qvr.md)
+from those counts, as the [structured module](lm/structured.qvr.md)
+describes.
 
 ## Verification
 
