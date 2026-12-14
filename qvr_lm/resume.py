@@ -13,12 +13,34 @@ import torch
 
 @dataclass
 class BatchCursor:
-    """Position in a replayable stream with a caller-chosen data identity."""
+    """Position in a replayable batch stream with a caller-chosen identity.
+
+    Attributes
+    ----------
+    identity : str
+        Nonempty name of the data stream, checked when a checkpoint is loaded.
+    completed : int
+        Number of batches whose updates have finished.
+
+    Raises
+    ------
+    ValueError
+        If `identity` is not a nonempty string or `completed` is not a
+        nonnegative `int`.
+    """
 
     identity: str
     completed: int = 0
 
     def __post_init__(self):
+        """Validate the identity and the batch count.
+
+        Raises
+        ------
+        ValueError
+            If `identity` is not a nonempty string or `completed` is not a
+            nonnegative `int`.
+        """
         if (
             not isinstance(self.identity, str)
             or not self.identity
@@ -38,7 +60,39 @@ def train_batches(
     max_steps: int | None = None,
     scheduler=None,
 ):
-    """Yield one loss per completed update, starting at the saved batch position."""
+    """Run updates from the saved batch position, one loss per update.
+
+    The first `cursor.completed` batches of the stream are skipped. After each
+    update the scheduler (if any) is stepped and the cursor is advanced, both
+    before the loss is yielded, so a checkpoint saved by the consumer
+    describes a completed update.
+
+    Parameters
+    ----------
+    step : Callable
+        Performs one update on a batch and returns its loss.
+    batches : Iterable
+        A stream that replays identically across runs.
+    cursor : BatchCursor
+        Position in the stream, updated in place.
+    max_steps : int or None, default None
+        Largest number of updates in this call. `None` runs to the end of the
+        stream.
+    scheduler : torch.optim.lr_scheduler.LRScheduler or None, default None
+        Learning-rate scheduler stepped after each update.
+
+    Yields
+    ------
+    float
+        The value returned by `step` for each completed update.
+
+    Raises
+    ------
+    ValueError
+        If `max_steps` is neither `None` nor a nonnegative `int`, or the
+        stream ends before the saved position. The error is raised when
+        iteration starts.
+    """
     if max_steps is not None and (type(max_steps) is not int or max_steps < 0):
         raise ValueError("max_steps must be a nonnegative integer")
     if max_steps == 0:
@@ -60,6 +114,13 @@ def train_batches(
 
 
 def _numpy_rng():
+    """Import NumPy's random module if NumPy is installed.
+
+    Returns
+    -------
+    types.ModuleType or None
+        `numpy.random`, or `None` when NumPy is unavailable.
+    """
     try:
         from numpy import random as numpy_rng
     except ImportError:
@@ -68,6 +129,22 @@ def _numpy_rng():
 
 
 def _rng_state(model, generators):
+    """Capture the state of every global and named random generator.
+
+    Parameters
+    ----------
+    model : torch.nn.Module or None
+        Model whose tensors decide whether the MPS generator is in use.
+    generators : Mapping[str, torch.Generator]
+        Named generators owned by the caller.
+
+    Returns
+    -------
+    dict
+        The keys `python`, `torch`, `numpy`, `cuda`, `mps`, and `generators`.
+        An entry is `None` when its source is unavailable or unused. Each
+        named generator is stored as its device string and state.
+    """
     numpy_rng = _numpy_rng()
     numpy_state = None
     if numpy_rng is not None:
@@ -92,6 +169,22 @@ def _rng_state(model, generators):
 
 
 def _check_rng(state, generators):
+    """Check that a saved random state can be restored in this process.
+
+    Parameters
+    ----------
+    state : dict
+        A state captured by `_rng_state`.
+    generators : Mapping[str, torch.Generator]
+        The generators that will receive the saved states.
+
+    Raises
+    ------
+    ValueError
+        If the generator names or devices differ from the saved ones, the
+        CUDA device count differs, an MPS state was saved and MPS is
+        unavailable, or a NumPy state was saved and NumPy is not installed.
+    """
     devices = {name: device for name, (device, _) in state["generators"].items()}
     if devices != {
         name: str(generator.device) for name, generator in generators.items()
@@ -106,6 +199,15 @@ def _check_rng(state, generators):
 
 
 def _restore_rng(state, generators):
+    """Restore every random generator from a captured state.
+
+    Parameters
+    ----------
+    state : dict
+        A state captured by `_rng_state`.
+    generators : Mapping[str, torch.Generator]
+        Named generators with the same names as when the state was captured.
+    """
     random.setstate(state["python"])
     torch.set_rng_state(state["torch"])
     if state["numpy"] is not None:
@@ -127,7 +229,28 @@ def save_training_state(
     scheduler=None,
     generators: Mapping[str, torch.Generator] | None = None,
 ):
-    """Atomically replace a checkpoint with state from a completed update."""
+    """Atomically replace a checkpoint with the state of a completed update.
+
+    The model, optimizer, scheduler, cursor, and random states are written to
+    a temporary file in the destination directory, flushed to disk, and then
+    renamed over `path`, so an interrupted save leaves the earlier checkpoint
+    intact.
+
+    Parameters
+    ----------
+    path : str or Path
+        Destination file.
+    model : torch.nn.Module
+        Model whose `state_dict` is saved.
+    optimizer : torch.optim.Optimizer
+        Optimizer whose `state_dict` is saved.
+    cursor : BatchCursor
+        Position in the batch stream.
+    scheduler : torch.optim.lr_scheduler.LRScheduler or None, default None
+        Scheduler whose `state_dict` is saved.
+    generators : Mapping[str, torch.Generator] or None, default None
+        Named generators whose states are saved with the global ones.
+    """
     path = Path(path)
     rng = _rng_state(model, generators or {})
     checkpoint = {
@@ -159,7 +282,40 @@ def load_training_state(
     scheduler=None,
     generators: Mapping[str, torch.Generator] | None = None,
 ) -> BatchCursor:
-    """Restore training state into matching objects and return the batch cursor."""
+    """Restore training state into matching objects.
+
+    The checkpoint is read onto the CPU with weights-only unpickling. The
+    model, optimizer, scheduler, and random states are restored only after
+    every compatibility check has passed.
+
+    Parameters
+    ----------
+    path : str or Path
+        Checkpoint written by `save_training_state`.
+    model : torch.nn.Module
+        Model to load parameters into.
+    optimizer : torch.optim.Optimizer
+        Optimizer to load state into.
+    identity : str
+        Identity of the batch stream about to be replayed.
+    scheduler : torch.optim.lr_scheduler.LRScheduler or None, default None
+        Scheduler to load state into. It must be given exactly when one was
+        saved.
+    generators : Mapping[str, torch.Generator] or None, default None
+        Generators to restore, with the saved names and devices.
+
+    Returns
+    -------
+    BatchCursor
+        The saved position in the batch stream.
+
+    Raises
+    ------
+    ValueError
+        If the checkpoint format is unsupported, the stream identity differs,
+        a scheduler is present on one side only, or the saved random state
+        cannot be restored in this process.
+    """
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if checkpoint.get("format") != 1:
         raise ValueError("unsupported training checkpoint format")
