@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qvr-lm"
-version = "0.2.0"
+version = "0.3.0"
 description = "Language model checkpoints and training objectives for QVR"
 requires-python = ">=3.14"
 dependencies = ["quivers>=0.88.0"]

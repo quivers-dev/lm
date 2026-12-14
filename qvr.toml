@@ -1,6 +1,6 @@
 [package]
 name = "lm"
-version = "0.2.0"
+version = "0.3.0"
 quivers = ">=0.88.0"
 modules = [
     "lm", "lm.distribution", "lm.autoregressive", "lm.strings", "lm.ngram",
