@@ -2,9 +2,13 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from .batches import Batch, IGNORE, Task, align
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 _FACTORIES = {
     "causal": "AutoModelForCausalLM",
@@ -110,7 +114,7 @@ class Checkpoint:
     """
 
     model: torch.nn.Module
-    tokenizer: object
+    tokenizer: "PreTrainedTokenizerBase"
     task: Task = "causal"
 
     def __post_init__(self):
@@ -734,7 +738,9 @@ class Checkpoint:
         """
         from .autoregressive import checkpoint_distribution
 
-        return checkpoint_distribution(self, context, start=start, stops=stops, max_length=max_length)
+        return checkpoint_distribution(
+            self, context, start=start, stops=stops, max_length=max_length
+        )
 
     def terminated_log_probability(self, tokens, *, start=None, stops=None):
         """Score a complete causal token string, including its termination.

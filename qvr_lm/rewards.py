@@ -3,7 +3,11 @@
 from dataclasses import dataclass
 
 import torch
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from transformers import (
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+    PreTrainedTokenizerBase,
+)
 
 from .objectives import pairwise_reward_loss
 
@@ -21,7 +25,7 @@ class RewardModel:
     """
 
     model: torch.nn.Module
-    tokenizer: object
+    tokenizer: PreTrainedTokenizerBase
 
     @classmethod
     def from_pretrained(

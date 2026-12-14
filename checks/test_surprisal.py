@@ -30,6 +30,11 @@ def toy(**options):
     return AutoregressiveLM(table, stops=[STOP], vocabulary=3, **options)
 
 
+def marks(profile):
+    assert profile.boundary is not None
+    return profile.boundary
+
+
 def binary(p):
     return -(p * log(p) + (1 - p) * log(1 - p))
 
@@ -89,8 +94,10 @@ def test_renyi_orders_decrease_and_reject_what_is_not_a_distribution():
 def test_entropy_keeps_a_gradient_through_outcomes_of_probability_zero():
     logits = torch.tensor([0.0, -inf, 1.0], dtype=torch.float64, requires_grad=True)
     renyi_entropy(logits.log_softmax(0)).backward()
-    assert logits.grad.isfinite().all()
-    assert logits.grad[1].item() == 0.0
+    grad = logits.grad
+    assert grad is not None
+    assert grad.isfinite().all()
+    assert grad[1].item() == 0.0
 
 
 def test_word_surprisals_partition_the_tokens_and_keep_the_stop_apart():
@@ -107,7 +114,7 @@ def test_word_surprisals_partition_the_tokens_and_keep_the_stop_apart():
 def test_boundary_correction_charges_a_word_for_not_being_continued():
     model = toy()
     one = surprisal_profile(model, (A,), word_initial=[A])
-    assert one.boundary.tolist() == pytest.approx([0.0, log(4)])
+    assert marks(one).tolist() == pytest.approx([0.0, log(4)])
     assert one.words([1]).tolist() == pytest.approx([log(2), log(4)])
     assert one.words([1], boundaries=True).tolist() == pytest.approx([log(8), 0.0])
 
@@ -115,9 +122,7 @@ def test_boundary_correction_charges_a_word_for_not_being_continued():
     corrected = two.words([2], boundaries=True)
     assert corrected.tolist() == pytest.approx([log(8 / 3), 0.0])
     # The corrections telescope to the boundary surprisal before the first token.
-    assert corrected.sum().item() == pytest.approx(
-        (two.total() - two.boundary[0]).item()
-    )
+    assert corrected.sum().item() == pytest.approx((two.total() - marks(two)[0]).item())
     with pytest.raises(ValueError, match="only word-initial token"):
         two.words([1, 1], boundaries=True)
     with pytest.raises(ValueError, match="only word-initial token"):
@@ -139,7 +144,7 @@ def test_zero_boundary_mass_at_a_word_edge_is_rejected():
 
     model = AutoregressiveLM(never_stops_early, stops=[STOP], vocabulary=3)
     profile = surprisal_profile(model, (A, B), word_initial=[A])
-    assert profile.boundary[1].isposinf()
+    assert marks(profile)[1].isposinf()
     # Half of the first draws begin with a symbol that cannot start a word, so
     # the word-level distribution conditions on the other half.
     assert profile.words([2], boundaries=True).tolist() == pytest.approx([0.0, 0.0])
@@ -150,7 +155,7 @@ def test_zero_boundary_mass_at_a_word_edge_is_rejected():
 
 
 def test_several_stop_ids_form_one_outcome_and_a_horizon_forces_the_stop():
-    def split_stop(prefix):
+    def split_stop(_prefix):
         return torch.tensor([0.5, 0.25, 0.25], dtype=torch.float64).log()
 
     model = AutoregressiveLM(split_stop, stops=[1, 2], vocabulary=3)
@@ -163,7 +168,7 @@ def test_several_stop_ids_form_one_outcome_and_a_horizon_forces_the_stop():
     forced = surprisal_profile(bounded, (0, 0), word_initial=[0])
     assert forced.surprisal.tolist() == pytest.approx([log(2), log(2), 0.0])
     assert forced.entropy.tolist() == pytest.approx([log(2), log(2), 0.0])
-    assert forced.boundary.tolist() == pytest.approx([0.0, 0.0, 0.0])
+    assert marks(forced).tolist() == pytest.approx([0.0, 0.0, 0.0])
     assert forced.total().item() == pytest.approx(-bounded.log_mass((0, 0)).item())
     with pytest.raises(ValueError, match="maximum length"):
         surprisal_profile(bounded, (0, 0, 0))
@@ -296,7 +301,7 @@ def test_text_surprisals_sum_subword_tokens_within_each_word(subword_lm):
 def test_text_surprisals_condition_on_a_prompt_and_reject_misaligned_input(
     subword_lm, make_lm
 ):
-    lm, starts = subword_lm
+    lm, _ = subword_lm
     alone = text_surprisals(lm, "slept")
     prompted = text_surprisals(lm, "slept", context="the child")
     conditional = lm.as_distribution("the child")
@@ -366,7 +371,7 @@ def test_whitespace_initial_tokens_mark_word_starts_in_a_byte_level_vocabulary()
         plain.surprisal.sum() + plain.stop
     )
     assert difference.item() == pytest.approx(
-        -corrected.profile.boundary[0].item(), abs=1e-4
+        -marks(corrected.profile)[0].item(), abs=1e-4
     )
     # Without the leading space the first word carries no boundary marker.
     with pytest.raises(ValueError, match="only word-initial token"):
