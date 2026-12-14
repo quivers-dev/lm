@@ -1,32 +1,47 @@
 # Which hidden structures could have produced this string?
 
-In *they can fish*, *can* may be a modal or a main verb and *fish* may be a
-verb or a noun. A model that generates words from parts of speech assigns the
-string the sum of the probabilities of the tag sequences that can produce it.
-A model that generates words at the leaves of a tree also sums over ways of
-grouping those words into constituents. We can compute both sums without
-enumerating the hidden structures.
+In *they can fish*, *can* may be a modal or a main verb, and *fish* may be
+a verb or a noun. A model that generates words from parts of speech
+assigns the string the sum of the probabilities of every tag sequence
+that can produce it. A model that generates words at the leaves of a tree
+also sums over the ways of grouping those words into constituents. The
+number of such analyses grows exponentially with the length of the
+string, and yet both sums can be computed in polynomial time.
 
-The forward algorithm groups paths by their last state. The inside algorithm
-groups subtrees by their root and by the portion of the string they generate.
-We first compute these quantities with explicit rules in QVR, then fit rule
-probabilities from unannotated strings in Python.
+This module computes them for a
+[hidden Markov model](https://en.wikipedia.org/wiki/Hidden_Markov_model)
+(HMM), by the forward algorithm, and for a binary
+[probabilistic context-free grammar](https://en.wikipedia.org/wiki/Probabilistic_context-free_grammar)
+(PCFG), by the inside algorithm. Both are instances of one idea:
+analyses that share a subproblem are grouped, and the sum over analyses
+distributes over the product within each. We first give the two
+recursions with explicit rules in QVR, then state when the resulting
+distribution on finite strings is normalized, and then describe the
+trainable Python models, which fit rule probabilities to unannotated
+strings. The [worked examples](examples/structured.qvr.md) check the
+recursions against sums over paths and trees written out by hand.
 
 ## Stopping a hidden Markov model
 
-A hidden Markov model (HMM) chooses an initial state, emits a token, then
-either stops in that state or moves to another. A separate start-to-stop
-transition generates the empty string. Sentence boundaries can also bear on
-the analysis of the final word. Brants’s tagger includes a transition from
-the final part of speech to the end marker when comparing candidate taggings.
-Its tag transitions depend on the preceding two tags, while the transitions
-here depend on one state. [Brants (2000, §2.1)](https://aclanthology.org/A00-1031/)
+An HMM chooses an initial state, emits a token, and then either stops in
+that state or moves to another. A separate start-to-stop transition
+generates the empty string. Sentence boundaries can bear on the analysis
+of the final word: the tagger of [Brants (2000)](https://doi.org/10.3115/974147.974178) includes a
+transition from the final part of speech to an end marker when comparing
+candidate taggings, though its transitions condition on two preceding
+tags where the chain here conditions on one state.
 
-Each `Boundary` gives the probability of starting or stopping in a particular
-state, depending on which list it belongs to. Initial weights include the
-probability of beginning a nonempty string, and the moves out of a state
-share their unit of probability with its stop. The emission probabilities
-sum to one within each state.
+A `Chain` over states $1,\ldots,S$ has an empty-string probability
+$\eta$, initial weights $\iota_j$, stopping weights $\sigma_j$,
+transition weights $a_{ij}$, and emission weights $e_j(v)$. It is locally
+normalized when
+
+$$\eta+\sum_j\iota_j=1,\qquad \sigma_i+\sum_j a_{ij}=1,\qquad \sum_v e_j(v)=1.$$
+
+Each `Boundary` gives the weight of starting or of stopping in a state,
+according to the list it belongs to, and rules that share their fields
+add. The functions below do not check normalization, so they compute the
+same sums for any nonnegative weights.
 
 ```qvr
 import std.data as D
@@ -75,12 +90,20 @@ define boundary_sum(rows : D.List[Boundary], current : D.FiniteMap[Int, Real]) :
             return row.mass * mass + rest
 ```
 
-After the first emission, the forward weight of state $j$ is the product
-of its initial weight and its probability of emitting that token. At each
-later position, we collect the mass arriving along every edge into $j$,
-then multiply by the emission probability in $j$. After the last token,
-only paths that also take a stopping transition contribute to the word.
-[Eisner (2016, §8.1 and Appendix B)](https://aclanthology.org/W16-5901/)
+The *forward weight* $\alpha_t(j)$ is the total weight of all paths that
+emit $w_1\cdots w_t$ and are in state $j$ at position $t$. Grouping paths
+by their last state gives the recursion
+
+$$\alpha_1(j)=\iota_j\,e_j(w_1),\qquad \alpha_t(j)=e_j(w_t)\sum_{i}\alpha_{t-1}(i)\,a_{ij},$$
+
+and only the paths that take a stopping transition after the last token
+contribute to the string:
+
+$$p(w)=\sum_j\alpha_n(j)\,\sigma_j,\qquad p(\varepsilon)=\eta.$$
+
+Each step visits every transition once, so the computation takes time
+$O(n\,|a|)$ for a string of length $n$, against the $S^n$ paths it sums
+([Eisner, 2016](https://doi.org/10.18653/v1/W16-5901)).
 
 ```qvr
 define continue_path(model : Chain, tokens : D.List[Int], current : D.FiniteMap[Int, Real]) : Real !{} =
@@ -104,13 +127,18 @@ export define forward_mass(model : Chain, word : D.List[Int]) : Real !{} =
 
 ## Summing over parse trees
 
-In a binary probabilistic context-free grammar (PCFG), a category either
-emits one token or expands to an ordered pair of categories. The probability
-of the string *old men and women*, for instance, can receive contributions
-from a tree in which *old* modifies *men* and another in which it modifies
-the coordination *men and women*. The inside weight $I(A,i,j)$ sums
-the probability of every subtree rooted at $A$ whose yield occupies
-positions $i$ through $j-1$. [Eisner (2016, §§2–3)](https://aclanthology.org/W16-5901/)
+In a binary PCFG, a category either emits one token or expands to an
+ordered pair of categories. The string *old men and women* receives
+contributions from a tree in which *old* modifies *men* and from one in
+which it modifies the coordination *men and women*. The *inside weight*
+$I(A,i,j)$ is the total probability of every subtree rooted in $A$ whose
+yield is $w_{i+1}\cdots w_j$ ([Eisner, 2016](https://doi.org/10.18653/v1/W16-5901)).
+
+A `Grammar` has an empty-string probability $\eta$, root weights
+$\rho_A$, binary rules $A\to B\,C$ with weights $\theta_{A\to BC}$, and
+lexical rules $A\to v$ with weights $\theta_{A\to v}$. The chart is a
+finite map from $(i,j,A)$ to $I(A,i,j)$, in which an absent entry is
+zero.
 
 ```qvr
 export record Binary {parent : Int, left : Int, right : Int, mass : Real}
@@ -153,10 +181,19 @@ define leaves(rules : D.List[Lexical], word : D.List[Int], i : Int, chart : Char
 ```
 
 A lexical rule contributes to a span of width one. For a wider span, each
-split $k$ and each rule $A\rightarrow B\ C$ contribute the product of the
-rule probability, $I(B,i,k)$, and $I(C,k,j)$. Computing the spans in order
-of increasing width ensures that both child weights are available even when
-the parent recurs on the right-hand side of a rule.
+split point $k$ and each binary rule contribute the product of the rule
+weight and the inside weights of the two children:
+
+$$I(A,i,i+1)=\theta_{A\to w_{i+1}},\qquad I(A,i,j)=\sum_{A\to B\,C}\ \sum_{k=i+1}^{j-1}\theta_{A\to BC}\,I(B,i,k)\,I(C,k,j).$$
+
+The string probability sums the complete spans over root categories:
+
+$$p(w)=\sum_A\rho_A\,I(A,0,n),\qquad p(\varepsilon)=\eta.$$
+
+Computing spans in order of increasing width ensures that both child
+weights are final before they are used, even when the parent recurs on
+the right-hand side of one of its own rules. With $|R|$ binary rules the
+computation takes time $O(n^3|R|)$.
 
 ```qvr
 define combine(rules : D.List[Binary], i : Int, k : Int, j : Int, chart : Chart) : Chart !{} =
@@ -206,33 +243,52 @@ export define inside_mass(grammar : Grammar, word : D.List[Int]) : Real !{} =
             roots(grammar.starts, n, chart)
 ```
 
+Both recursions use only sums and products of weights, and so they
+remain valid when these are replaced by the operations of any
+[semiring](https://quivers.dev/reference/qvr/semirings/). The trainable
+models below use the log semiring, in which the product is addition and
+the sum is log-sum-exp.
+
 ## Keeping the finite-string distribution normalized
 
-For an explicit QVR grammar, the sum of the binary and lexical probabilities
-must be one for each parent, and the initial weights must sum to one with
-the empty-string probability. Even when these conditions hold, a derivation
-can have positive probability of continuing forever. A grammar with the
-single category $A$ illustrates the problem. If $A$ expands to two copies
-of itself with probability $b>1/2$ and otherwise emits a terminal, the
-total probability of finite trees is $(1-b)/b$.
-[Chi and Geman (1998, §1)](https://aclanthology.org/J98-2005/)
+Local normalization is necessary for a language model but not sufficient.
+For a grammar, the binary and lexical weights of each parent must sum to
+one, and the root weights must sum to one with $\eta$. Even then a
+derivation can have positive probability of never terminating. A grammar
+with the single category $A$ illustrates the problem: if $A$ expands to
+two copies of itself with probability $b$ and otherwise emits a terminal,
+the total probability $q$ of finite trees is the least solution of
+$q=(1-b)+b\,q^2$, which is $(1-b)/b<1$ whenever $b>1/2$
+([Chi and Geman, 1998](https://aclanthology.org/J98-2005/)).
 
-The [trainable grammar](../qvr_lm/structured.py) sets an upper bound
-$c<1/2$ on each category’s branching probability. The expected number
-of nonterminals at depth $d$ is thus at most $(2c)^d$, which also bounds
-the probability that a derivation reaches that depth. This bound tends
-to zero. The trainable HMM imposes a positive lower bound $s$ on the
-probability of stopping at each step, so the probability of continuing
-for $d$ more steps is at most $(1-s)^d$.
+The trainable [`ProbabilisticGrammar`](../qvr_lm/structured.py) rules
+this out by bounding each category's branching probability by a constant
+$c<1/2$. The expected number of nonterminals at depth $d$ of a derivation
+is then at most $(2c)^d$, which by Markov's inequality also bounds the
+probability that a derivation reaches depth $d$, and this bound tends to
+zero. The trainable `HiddenMarkovModel` imposes a lower bound $s>0$ on
+the probability of stopping at each step, so that the probability of
+continuing for $d$ more steps is at most $(1-s)^d$. Both models are thus
+tight for every parameter value the optimizer can reach. The bounds are
+sufficient conditions, and they exclude some tight grammars, for
+instance one that branches with probability exactly one half.
 
 ## Fitting to strings without paths or trees
 
-The trainable models use log probabilities, so multiplying small rule
-probabilities becomes addition and summing alternatives becomes a
-log-sum-exp operation. A derivation's contribution to the gradient of the
-log probability is weighted by its posterior probability given the string.
-We can thus fit either model to an unannotated corpus, retaining uncertainty
-about the hidden structure at every step. [Eisner (2016, §§4–5)](https://aclanthology.org/W16-5901/)
+The trainable models parameterize every local distribution by a softmax
+and run the two recursions in log space. Since $\log p_\theta(w)$ is then
+a differentiable function of the parameters, both models can be fitted to
+an unannotated corpus by gradient ascent on the likelihood with
+[`fit_strings`](distribution.qvr.md#fitting-a-user-defined-distribution).
+The gradient has a familiar reading: for a rule with log weight
+$\lambda_r$,
+
+$$\frac{\partial\log p_\theta(w)}{\partial\lambda_r}=\mathbb{E}\bigl[\,\#r\mid w\,\bigr],$$
+
+the expected number of uses of $r$ among the analyses of $w$ under the
+posterior. Backpropagation through the forward or inside recursion thus
+computes the same expectations as the forward-backward and inside-outside
+algorithms ([Eisner, 2016](https://doi.org/10.18653/v1/W16-5901)).
 
 ```python
 from copy import deepcopy
@@ -245,26 +301,33 @@ for model in models:
     fit_strings(model, [[(), (0, 1)]] * 4, learning_rate=0.02)
 ```
 
-We may instead wish to update only the probabilities of emitting *a* and
-*b*, holding the transition and branching probabilities fixed. An
-expectation-maximization (EM) update uses the expected number of times each
-state or category emitted each token. For the HMM, we add the posterior state
-probabilities at the positions where that token occurs. For the PCFG, we
-differentiate the log inside sum with respect to the log weight of each
-lexical rule, treating these weights as independent variables.
-[Eisner (2016, §§4–5)](https://aclanthology.org/W16-5901/)
+We may instead wish to update only the emission probabilities, holding
+the transition and branching probabilities fixed. An
+[expectation-maximization](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm)
+(EM) update ([Dempster et al., 1977](https://doi.org/10.1111/j.2517-6161.1977.tb01600.x)) uses the expected
+number of times $\bar c(j,v)$ that each state or category $j$ emitted
+each token $v$. For the HMM, these are sums of the posterior state
+probabilities $\gamma_t(j)\propto\alpha_t(j)\,\beta_t(j)$ over the
+positions where $v$ occurs. For the PCFG, they are the gradient above
+with respect to the log weights of the lexical rules. Normalizing each
+occupied row,
 
-Normalizing each occupied row of expected counts gives the emission
-probabilities that maximize its expected complete-data log likelihood.
-Chi and Geman use this reestimation for the full set of rules expanding a
-given nonterminal. [Chi and Geman (1998, §2.1)](https://aclanthology.org/J98-2005/)
+$$\hat e_j(v)=\frac{\bar c(j,v)}{\sum_{v'}\bar c(j,v')},$$
 
-The function `lexical_em_step` moves the emission probabilities a fraction
-of the way to this maximum. Such a partial update is a *generalized EM
-step*. Concavity of the expected log likelihood in the emission probabilities
-ensures that it cannot decrease along this update, and tokens absent from
-a batch retain some probability in every row that previously assigned them
-positive mass.
+maximizes the expected complete-data log likelihood, the reestimation
+that [Chi and Geman (1998)](https://aclanthology.org/J98-2005/) show always yields a tight grammar
+when applied to all the rules of a nonterminal.
+
+The function `lexical_em_step` moves each occupied row a fraction
+$\rho\in(0,1)$ of the way to this maximum,
+
+$$e_j^{\mathrm{new}}=(1-\rho)\,e_j+\rho\,\hat e_j,$$
+
+and returns the expected counts. Such a partial update is a *generalized*
+EM step. The expected complete-data log likelihood is concave in $e_j$,
+so it cannot decrease along the segment toward its maximizer, and a token
+absent from a batch retains positive probability in every row that
+previously gave it some.
 
 ```python
 from qvr_lm.structured import lexical_em_step
@@ -276,7 +339,8 @@ for model in models:
 If a speaker judges *ab* preferable to *ba*, we can record the judgment
 as a pair of token sequences and train on their relative probabilities.
 Copying the fitted model fixes the reference probabilities while the
-preference trainer updates the model. [Training on whole strings](distribution.qvr.md)
+[preference trainer](distribution.qvr.md#fitting-a-user-defined-distribution)
+updates the model.
 
 ```python
 for model in models:
@@ -285,11 +349,12 @@ for model in models:
     fit_preferences(model, reference, [judgments] * 4, learning_rate=0.02)
 ```
 
-For an observed string, `state_posterior` gives the HMM state probabilities
-at each position after conditioning on the entire string and its end.
-The grammar’s `root_posterior` gives the category probabilities at the root
-of a nonempty yield. A call to `sample` draws a complete string from either
-model, including the possibility of drawing the empty string.
+For an observed string, `state_posterior` returns the HMM posteriors
+$\gamma_t(j)$ at each position, conditioned on the entire string and on
+its end. The grammar's `root_posterior` returns the posterior over the
+root category of a nonempty yield, proportional to $\rho_A\,I(A,0,n)$. A
+call to `sample` draws a complete string from either model, the empty
+string included.
 
 ```python
 import torch
@@ -301,20 +366,16 @@ draws = torch.Generator().manual_seed(5)
 words = [model.sample(generator=draws) for model in models]
 ```
 
-The [exact examples](examples/structured.qvr.md) compare hidden paths with
-different stopping probabilities and sum two parses of the same three-token
-string.
+The [exact examples](examples/structured.qvr.md) compare hidden paths
+with different stopping probabilities and sum the two parses of a
+three-token string. The [string models](strings.qvr.md) are the special
+case in which the latent structure is a single class, and the
+[estimation module](estimation.qvr.md) treats latent structures too
+numerous to sum.
 
 ## References
 
-Brants, Thorsten. 2000. TnT – A Statistical Part-of-Speech Tagger. In
-*Sixth Applied Natural Language Processing Conference*, pp. 224–231.
-[ACL Anthology](https://aclanthology.org/A00-1031/)
-
-Chi, Zhiyi and Stuart Geman. 1998. Estimation of Probabilistic Context-Free
-Grammars. *Computational Linguistics* 24(2), 299–305.
-[ACL Anthology](https://aclanthology.org/J98-2005/)
-
-Eisner, Jason. 2016. Inside-Outside and Forward-Backward Algorithms Are Just
-Backprop (tutorial paper). In *Proceedings of the Workshop on Structured
-Prediction for NLP*, pp. 1–17. [ACL Anthology](https://aclanthology.org/W16-5901/)
+- Brants, T. (2000). TnT: A statistical part-of-speech tagger. In *Proceedings of the Sixth Conference on Applied Natural Language Processing*, 224–231. [doi:10.3115/974147.974178](https://doi.org/10.3115/974147.974178)
+- Chi, Z., & Geman, S. (1998). Estimation of probabilistic context-free grammars. *Computational Linguistics*, 24(2), 299–305. [aclanthology.org/J98-2005](https://aclanthology.org/J98-2005/)
+- Dempster, A. P., Laird, N. M., & Rubin, D. B. (1977). Maximum likelihood from incomplete data via the EM algorithm. *Journal of the Royal Statistical Society: Series B (Methodological)*, 39(1), 1–22. [doi:10.1111/j.2517-6161.1977.tb01600.x](https://doi.org/10.1111/j.2517-6161.1977.tb01600.x)
+- Eisner, J. (2016). Inside-outside and forward-backward algorithms are just backprop (tutorial paper). In *Proceedings of the Workshop on Structured Prediction for NLP*, 1–17. [doi:10.18653/v1/W16-5901](https://doi.org/10.18653/v1/W16-5901)
